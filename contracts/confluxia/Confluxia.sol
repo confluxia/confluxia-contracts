@@ -11,12 +11,18 @@ interface IVerifier {
 }
 
 abstract contract Confluxia is MerkleTreeWithHistory, ReentrancyGuard {
+  // The bundled v1 verification key is for Withdraw(20).
+  uint32 private constant WITHDRAWAL_TREE_HEIGHT = 20;
+
   IVerifier public immutable verifier;
   uint256 public denomination;
 
   mapping(bytes32 => bool) public nullifierHashes;
   // we store all commitments just to prevent accidental deposits with the same commitment
   mapping(bytes32 => bool) public commitments;
+
+  error InvalidMerkleTreeHeight(uint32 height);
+  error InvalidVerifier();
 
   event Deposit(bytes32 indexed commitment, uint32 leafIndex, uint256 timestamp);
   event Withdrawal(address to, bytes32 nullifierHash, address indexed relayer, uint256 fee);
@@ -26,15 +32,17 @@ abstract contract Confluxia is MerkleTreeWithHistory, ReentrancyGuard {
     @param _verifier the address of SNARK verifier for this contract
     @param _hasher the address of MiMC hash contract
     @param _denomination transfer amount for each deposit
-    @param _merkleTreeHeight the height of deposits' Merkle Tree
+    @param _merkleTreeHeight the withdrawal circuit's tree height (20)
   */
   constructor(
     IVerifier _verifier,
     IHasher _hasher,
     uint256 _denomination,
     uint32 _merkleTreeHeight
-  ) MerkleTreeWithHistory(_merkleTreeHeight, _hasher) {
+  ) MerkleTreeWithHistory(WITHDRAWAL_TREE_HEIGHT, _hasher) {
     require(_denomination > 0, "denomination should be greater than 0");
+    if (_merkleTreeHeight != WITHDRAWAL_TREE_HEIGHT) revert InvalidMerkleTreeHeight(_merkleTreeHeight);
+    if (address(_verifier).code.length == 0) revert InvalidVerifier();
     verifier = _verifier;
     denomination = _denomination;
   }

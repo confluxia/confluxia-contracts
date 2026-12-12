@@ -11,3 +11,4 @@
 /ignition/deployments/local-*/
 /.env
 /.env.*
+!/.env.example

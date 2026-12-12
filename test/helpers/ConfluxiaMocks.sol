@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {IHasher} from "../../contracts/confluxia/MerkleTreeWithHistory.sol";
 import {Confluxia, IVerifier} from "../../contracts/confluxia/Confluxia.sol";
 import {ConfluxiaMinerPool} from "../../contracts/confluxia/ConfluxiaMinerPool.sol";
+import {TAOConfluxia} from "../../contracts/confluxia/TAOConfluxia.sol";
 
 contract MockFieldHasher is IHasher {
   uint256 private constant FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
@@ -18,6 +19,14 @@ contract MockInputVerifier is IVerifier {
   // Test proofs encode the exact public inputs so that pool tests can check input binding.
   function verifyProof(bytes memory proof, uint256[6] memory inputs) external pure returns (bool) {
     return keccak256(proof) == keccak256(abi.encode(inputs));
+  }
+}
+
+contract FullTAOConfluxiaMock is TAOConfluxia {
+  constructor(IVerifier verifier_, IHasher hasher_, uint256 denomination_, ConfluxiaMinerPool minerPool_)
+    TAOConfluxia(verifier_, hasher_, denomination_, 20, minerPool_)
+  {
+    nextIndex = uint32(1) << levels;
   }
 }
 

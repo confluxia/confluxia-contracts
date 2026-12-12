@@ -7,6 +7,8 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 contract ConfluxiaMinerPool is Ownable, ReentrancyGuard {
   uint16 public constant MAX_WITHDRAWAL_FEE_BPS = 10;
   uint256 private constant BASIS_POINTS = 10_000;
+  // Bittensor settles native transfers in whole rao even when msg.value includes fractional rao.
+  uint256 private immutable settlementUnit;
 
   address payable public feeTreasury;
   uint16 public withdrawalFeeBps;
@@ -16,6 +18,7 @@ contract ConfluxiaMinerPool is Ownable, ReentrancyGuard {
   error InvalidTreasury();
   error FeeAboveMaximum(uint16 feeBps);
   error EmptyProtocolFee();
+  error InvalidProtocolFeePrecision();
   error NoFeesToClaim();
   error TreasuryTransferFailed();
 
@@ -25,6 +28,7 @@ contract ConfluxiaMinerPool is Ownable, ReentrancyGuard {
   event ProtocolFeesClaimed(address indexed treasury, uint256 amount);
 
   constructor(address _owner, address payable _feeTreasury) {
+    settlementUnit = (block.chainid == 964 || block.chainid == 945) ? 1e9 : 1;
     if (_owner == address(0)) revert InvalidOwner();
     if (_owner != owner()) transferOwnership(_owner);
     _setFeeTreasury(_feeTreasury);
@@ -42,16 +46,18 @@ contract ConfluxiaMinerPool is Ownable, ReentrancyGuard {
     _setFeeTreasury(_feeTreasury);
   }
 
-  /// @notice Quote the current protocol fee in wei, rounded down.
+  /// @notice Quote the current protocol fee in wei, rounded down to the chain's settlement unit.
   function protocolFee(uint256 _denomination) external view returns (uint256) {
     uint256 feeBps = withdrawalFeeBps;
     // Split before multiplying so that large denominations cannot overflow.
-    return (_denomination / BASIS_POINTS) * feeBps + (_denomination % BASIS_POINTS) * feeBps / BASIS_POINTS;
+    uint256 fee = (_denomination / BASIS_POINTS) * feeBps + (_denomination % BASIS_POINTS) * feeBps / BASIS_POINTS;
+    return fee - fee % settlementUnit;
   }
 
   /// @notice Accrue the native currency sent by a pool for the treasury.
   function accrueProtocolFee() external payable {
     if (msg.value == 0) revert EmptyProtocolFee();
+    if (msg.value % settlementUnit != 0) revert InvalidProtocolFeePrecision();
     accruedProtocolFees += msg.value;
     emit ProtocolFeeAccrued(msg.sender, msg.value);
   }

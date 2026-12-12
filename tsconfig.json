@@ -7,5 +7,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["hardhat.config.ts", "artifacts/**/*.d.ts", "ignition/modules/**/*.ts", "test/**/*.ts"]
+  "include": ["hardhat.config.ts", "artifacts/**/*.d.ts", "ignition/modules/**/*.ts", "scripts/**/*.ts", "test/**/*.ts"]
 }

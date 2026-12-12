@@ -15,7 +15,7 @@ yarn test
 
 ## Deploy the verifier
 
-Run `yarn deploy:simulate` to deploy the Confluxia v1 Groth16 verifier to an in-memory Hardhat network. To generate proofs for this verifier, use the v1 proving key and a 20-level tree. The [ceremony record](ceremony/v1/README.md) documents the artifacts and how to verify the key. The `TAOConfluxia` constructor takes the verifier address, a compatible MiMC hasher address, its denomination in EVM wei (1 TAO = 10¹⁸ wei), the tree height used by the proof circuit, and the shared `ConfluxiaMinerPool` address.
+Run `yarn deploy:simulate` to deploy the Confluxia v1 Groth16 verifier to an in-memory Hardhat network. To generate proofs for this verifier, use the v1 proving key and a 20-level tree. The [ceremony record](ceremony/v1/README.md) documents the artifacts and how to verify the key. The `TAOConfluxia` constructor takes the verifier address, a compatible MiMC hasher address, its denomination in EVM wei (1 TAO = 10¹⁸ wei), the required tree height of `20`, and the shared `ConfluxiaMinerPool` address. Other heights revert during deployment.
 
 New pools use `uint256(keccak256("confluxia")) % FIELD_SIZE` as their empty-leaf value. Off-chain proof builders should read `ZERO_VALUE()` from the target pool and derive the higher empty nodes with the same MiMC hash used by the contract.
 
@@ -29,7 +29,7 @@ Wallet-to-miner selections belong in access-controlled application storage off-c
 
 The fee starts at zero. The owner can call `setWithdrawalFeeBps` with `0` through `10` basis points (0% through 0.1%) and `setFeeTreasury(address)` to update the treasury. OpenZeppelin's `transferOwnership` hands off both controls. `renounceOwnership` permanently freezes the current rate and treasury.
 
-`protocolFee(denomination)` quotes the fee in wei at the current rate. Each successful withdrawal pays the denomination minus the relayer and protocol fees to the recipient and forwards the protocol fee to the shared contract. Anyone can call `claimProtocolFees()` to send all accrued fees to the treasury configured at the start of the claim, including fees accrued before a treasury change.
+`protocolFee(denomination)` quotes the fee in wei at the current rate. On Bittensor mainnet and testnet, the quote rounds down to whole rao (1 rao = 10⁹ EVM wei). The shared contract accepts fee contributions in whole rao on those networks. Each successful withdrawal pays the denomination minus the relayer and protocol fees to the recipient and forwards the protocol fee to the shared contract. Anyone can call `claimProtocolFees()` to send all accrued fees to the treasury configured at the start of the claim, including fees accrued before a treasury change.
 
 ## Deploy to Bittensor EVM
 
@@ -38,19 +38,27 @@ The fee starts at zero. The owner can call `setWithdrawalFeeBps` with `0` throug
 | `bittensorMainnet` | 964 | `https://lite.chain.opentensor.ai` |
 | `bittensorTestnet` | 945 | `https://test.chain.opentensor.ai` |
 
-Set the key for a funded Bittensor EVM account on the network you will use. These commands deploy the verifier.
+Copy `.env.example` to `.env` in the project root if you do not already have one. Fill in the private key for a funded account and the treasury address for the network you want to deploy to. The script deploys separate pools for `0.1`, `1`, `10`, `100`, and `1000` TAO. Each pool uses a 20-level tree and shares the network's verifier, MiMC hasher, and fee pool. A new fee pool starts with a zero withdrawal fee.
+
+### Testnet
 
 ```sh
-# Testnet
-yarn hardhat keystore set BITTENSOR_TESTNET_PRIVATE_KEY
-yarn deploy:bittensor:testnet
-
-# Mainnet
-yarn hardhat keystore set BITTENSOR_MAINNET_PRIVATE_KEY
-yarn deploy:bittensor:mainnet
+yarn deploy:bittensor:testnet:stack
 ```
 
-The verifier uses Bittensor's BN254 addition precompile at `0x09` on both Bittensor chains. It uses the standard Ethereum address `0x06` on other chains.
+### Mainnet
+
+```sh
+yarn deploy:bittensor:mainnet:stack
+```
+
+The script uses the deployer as fee owner. Git ignores the local `.env` file.
+
+Ignition records addresses in `ignition/deployments/chain-945/` for testnet and `ignition/deployments/chain-964/` for mainnet. Rerun the same command with the same settings to resume an interrupted deployment. Keep the journal when moving to the stricter verifier. Ignition reuses the MiMC hasher and miner pool recorded there and deploys a new verifier and denomination pools. Earlier pools retain the verifier address set by their constructor. The verifier-only commands `yarn deploy:bittensor:testnet` and `yarn deploy:bittensor:mainnet` use the same journals.
+
+The stack script spaces its RPC calls and retries reads after rate limits, transient connection failures, and gateway errors. It uses the server's `Retry-After` delay when provided. If the endpoint remains unreliable, keep the deployment journal and set `BITTENSOR_TESTNET_RPC_URL` or `BITTENSOR_MAINNET_RPC_URL` in `.env` to use another endpoint on the same chain.
+
+The verifier uses Bittensor's BN254 addition precompile at `0x09` on both Bittensor chains. It uses the standard Ethereum address `0x06` on other chains. The stricter verifier requires exactly 256 proof bytes and accepts a pairing only when the precompile returns the 32-byte encoding of `1`. It uses the existing Confluxia v1 proving key and circuit.
 
 ## Deploy to Sepolia
 

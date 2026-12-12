@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { network } from "hardhat";
-import { encodeAbiParameters, maxUint256, slice } from "viem";
+import { concatHex, encodeAbiParameters, maxUint256, slice, size } from "viem";
 
 import confluxiaVerifierModule from "../ignition/modules/ConfluxiaVerifier.js";
 
@@ -91,10 +91,17 @@ describe("Confluxia verifier", () => {
     assert.equal(await verifier.read.verifyProof([zeroProof, [scalarField - 1n, 0n, 0n, 0n, 0n, 0n]]), false);
   });
 
-  test("reverts on an empty or truncated proof and on a point outside the curve", async () => {
+  test("rejects any encoding other than a 256-byte proof", async () => {
     const { verifier } = await networkHelpers.loadFixture(deployVerifier);
-    await viem.assertions.revert(verifier.read.verifyProof(["0x", zeroInputs]));
-    await viem.assertions.revert(verifier.read.verifyProof([slice(validProof, 0, 255), publicInputs]));
+    for (const proof of ["0x", slice(validProof, 0, 255), concatHex([validProof, "0x00"])] as const) {
+      await viem.assertions.revertWithCustomErrorWithArgs(
+        verifier.read.verifyProof([proof, publicInputs]), verifier, "InvalidProofLength", [BigInt(size(proof))],
+      );
+    }
+  });
+
+  test("rejects a point outside the curve", async () => {
+    const { verifier } = await networkHelpers.loadFixture(deployVerifier);
     const invalidPoint = encodeProof([1n, 1n, 0n, 0n, 0n, 0n, 0n, 0n]);
     await viem.assertions.revert(verifier.read.verifyProof([invalidPoint, zeroInputs]));
   });

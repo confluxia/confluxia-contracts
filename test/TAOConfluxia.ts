@@ -6,6 +6,7 @@ import { encodeAbiParameters, encodeDeployData, getAddress, parseEther, toHex, z
 const { viem, networkHelpers } = await network.create("default");
 const publicClient = await viem.getPublicClient();
 const denomination = parseEther("1");
+const treeHeight = 20;
 const word = (value: bigint) => toHex(value, { size: 32 });
 const firstCommitment = word(1n);
 const firstNullifier = word(101n);
@@ -16,7 +17,9 @@ async function deployPool() {
   const verifier = await viem.deployContract("MockInputVerifier");
   const [deployer, recipientWallet, relayerWallet] = await viem.getWalletClients();
   const minerPool = await viem.deployContract("ConfluxiaMinerPool", [deployer.account.address, relayerWallet.account.address]);
-  const pool = await viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, denomination, 6, minerPool.address]);
+  const pool = await viem.deployContract("TAOConfluxia", [
+    verifier.address, hasher.address, denomination, treeHeight, minerPool.address,
+  ]);
   return {
     hasher,
     verifier,
@@ -49,9 +52,42 @@ describe("TAOConfluxia deposits", () => {
     assert.equal(getAddress(await pool.read.hasher()), getAddress(hasher.address));
     assert.equal(getAddress(await pool.read.minerPool()), getAddress(minerPool.address));
     await assert.rejects(
-      viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, 0n, 6, minerPool.address]),
+      viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, 0n, treeHeight, minerPool.address]),
       /denomination should be greater than 0/,
     );
+  });
+
+  test("requires the 20-level tree used by the bundled verifier", async () => {
+    const { pool, hasher, minerPool } = await networkHelpers.loadFixture(deployPool);
+    const verifier = await viem.deployContract("Verifier");
+    const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
+    for (const height of [0, 1, 6, 19, 21, 31, 32, 2 ** 32 - 1]) {
+      const data = encodeDeployData({
+        abi: pool.abi,
+        bytecode,
+        args: [verifier.address, hasher.address, denomination, height, minerPool.address],
+      });
+      await viem.assertions.revertWithCustomErrorWithArgs(
+        publicClient.call({ data }), pool, "InvalidMerkleTreeHeight", [height],
+      );
+    }
+    const verifiedPool = await viem.deployContract("TAOConfluxia", [
+      verifier.address, hasher.address, denomination, treeHeight, minerPool.address,
+    ]);
+    assert.equal(await verifiedPool.read.levels(), treeHeight);
+  });
+
+  test("rejects a verifier address without deployed code", async () => {
+    const { pool, hasher, minerPool, recipient } = await networkHelpers.loadFixture(deployPool);
+    const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
+    for (const invalidVerifier of [zeroAddress, recipient]) {
+      const data = encodeDeployData({
+        abi: pool.abi,
+        bytecode,
+        args: [invalidVerifier, hasher.address, denomination, treeHeight, minerPool.address],
+      });
+      await viem.assertions.revertWithCustomError(publicClient.call({ data }), pool, "InvalidVerifier");
+    }
   });
 
   test("rejects a zero address, an EOA, and an unrelated contract as its shared miner pool", async () => {
@@ -61,7 +97,7 @@ describe("TAOConfluxia deposits", () => {
       const data = encodeDeployData({
         abi: pool.abi,
         bytecode,
-        args: [verifier.address, hasher.address, denomination, 6, invalidPool],
+        args: [verifier.address, hasher.address, denomination, treeHeight, invalidPool],
       });
       await viem.assertions.revertWithCustomError(publicClient.call({ data }), pool, "InvalidMinerPool");
     }
@@ -123,18 +159,17 @@ describe("TAOConfluxia deposits", () => {
     );
     assert.equal(await pool.read.commitments([invalid]), false);
 
-    const smallPool = await viem.deployContract(
-      "TAOConfluxia", [verifier.address, hasher.address, denomination, 1, minerPool.address],
+    const fullPool = await viem.deployContract(
+      "FullTAOConfluxiaMock", [verifier.address, hasher.address, denomination, minerPool.address],
     );
-    await smallPool.write.deposit([firstCommitment], { value: denomination });
-    await smallPool.write.deposit([word(2n)], { value: denomination });
-    const fullRoot = await smallPool.read.getLastRoot();
+    const fullRoot = await fullPool.read.getLastRoot();
     await viem.assertions.revertWith(
-      smallPool.write.deposit([word(3n)], { value: denomination }), "Merkle tree is full. No more leaves can be added",
+      fullPool.write.deposit([firstCommitment], { value: denomination }), "Merkle tree is full. No more leaves can be added",
     );
-    assert.equal(await smallPool.read.commitments([word(3n)]), false);
-    assert.equal(await smallPool.read.getLastRoot(), fullRoot);
-    assert.equal(await publicClient.getBalance({ address: smallPool.address }), 2n * denomination);
+    assert.equal(await fullPool.read.commitments([firstCommitment]), false);
+    assert.equal(await fullPool.read.nextIndex(), 2 ** treeHeight);
+    assert.equal(await fullPool.read.getLastRoot(), fullRoot);
+    assert.equal(await publicClient.getBalance({ address: fullPool.address }), 0n);
   });
 });
 
@@ -210,7 +245,7 @@ describe("TAOConfluxia withdrawals", () => {
     const { hasher, minerPool, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
     const verifier = await viem.deployContract("Verifier");
     const pool = await viem.deployContract(
-      "TAOConfluxia", [verifier.address, hasher.address, denomination, 6, minerPool.address],
+      "TAOConfluxia", [verifier.address, hasher.address, denomination, treeHeight, minerPool.address],
     );
     await pool.write.deposit([firstCommitment], { value: denomination });
     const root = await pool.read.getLastRoot();
@@ -218,7 +253,9 @@ describe("TAOConfluxia withdrawals", () => {
     const zeroProof = encodeAbiParameters([{ type: "uint256[8]" }], [[0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]]);
 
     await viem.assertions.revertWith(pool.write.withdraw([zeroProof, ...inputs]), "Invalid withdraw proof");
-    await viem.assertions.revert(pool.write.withdraw(["0x", ...inputs]));
+    await viem.assertions.revertWithCustomErrorWithArgs(
+      pool.write.withdraw(["0x", ...inputs]), verifier, "InvalidProofLength", [0n],
+    );
     assert.equal(await pool.read.isSpent([firstNullifier]), false);
     assert.equal(await publicClient.getBalance({ address: pool.address }), denomination);
   });

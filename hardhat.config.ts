@@ -1,5 +1,12 @@
+import { existsSync } from "node:fs";
+import { loadEnvFile } from "node:process";
 import hardhatToolboxViem from "@nomicfoundation/hardhat-toolbox-viem";
 import { configVariable, defineConfig } from "hardhat/config";
+
+const envFile = new URL("./.env", import.meta.url);
+if (existsSync(envFile)) {
+  loadEnvFile(envFile);
+}
 
 export default defineConfig({
   plugins: [hardhatToolboxViem],
@@ -21,14 +28,14 @@ export default defineConfig({
       type: "http",
       chainType: "l1",
       chainId: 964,
-      url: "https://lite.chain.opentensor.ai",
+      url: process.env.BITTENSOR_MAINNET_RPC_URL?.trim() || "https://lite.chain.opentensor.ai",
       accounts: [configVariable("BITTENSOR_MAINNET_PRIVATE_KEY")],
     },
     bittensorTestnet: {
       type: "http",
       chainType: "l1",
       chainId: 945,
-      url: "https://test.chain.opentensor.ai",
+      url: process.env.BITTENSOR_TESTNET_RPC_URL?.trim() || "https://test.chain.opentensor.ai",
       accounts: [configVariable("BITTENSOR_TESTNET_PRIVATE_KEY")],
     },
     sepolia: {

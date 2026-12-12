@@ -21,6 +21,7 @@ import {
 const { viem, networkHelpers } = await network.create("default");
 const publicClient = await viem.getPublicClient();
 const denomination = parseEther("1");
+const treeHeight = 20;
 const maxFee = denomination / 1_000n;
 const relayerFee = parseEther("0.01");
 const word = (value: bigint) => toHex(value, { size: 32 });
@@ -30,7 +31,7 @@ async function deployPools() {
   const verifier = await viem.deployContract("MockInputVerifier");
   const [deployer, owner, recipient, relayer, treasury] = await viem.getWalletClients();
   const minerPool = await viem.deployContract("ConfluxiaMinerPool", [owner.account.address, treasury.account.address]);
-  const taoArgs = [verifier.address, hasher.address, denomination, 6, minerPool.address] as const;
+  const taoArgs = [verifier.address, hasher.address, denomination, treeHeight, minerPool.address] as const;
   const taoPool = await viem.deployContract("TAOConfluxia", taoArgs);
   return { minerPool, taoPool, taoArgs, deployer, owner, recipient, relayer, treasury };
 }
@@ -428,4 +429,59 @@ describe("ConfluxiaMinerPool", () => {
     assert.equal(await publicClient.getBalance({ address: minerPool.address }), excessBalance);
     await viem.assertions.revertWithCustomError(minerPool.write.claimProtocolFees(), minerPool, "NoFeesToClaim");
   });
+});
+
+describe("ConfluxiaMinerPool on Bittensor", () => {
+  for (const chainId of [945, 964]) {
+    test(`settles and claims only whole rao on chain ${chainId}`, async () => {
+      // Hardhat transfers exact wei. The chain ID activates the contract's Bittensor precision checks.
+      const { viem: bittensorViem } = await network.create({ network: "default", override: { chainId } });
+      const client = await bittensorViem.getPublicClient();
+      const [owner, recipient, relayer, treasury] = await bittensorViem.getWalletClients();
+      const minerPool = await bittensorViem.deployContract("ConfluxiaMinerPool", [owner.account.address, treasury.account.address]);
+      const weiPerRao = 1_000_000_000n;
+      assert.equal(await client.getChainId(), chainId);
+
+      await minerPool.write.accrueProtocolFee({ value: weiPerRao });
+      for (const value of [weiPerRao - 1n, weiPerRao + 1n]) {
+        await bittensorViem.assertions.revertWithCustomError(
+          minerPool.write.accrueProtocolFee({ value }),
+          minerPool,
+          "InvalidProtocolFeePrecision",
+        );
+      }
+      assert.equal(await minerPool.read.accruedProtocolFees(), weiPerRao);
+      assert.equal(await client.getBalance({ address: minerPool.address }), weiPerRao);
+
+      const poolDenomination = 1_501n * weiPerRao;
+      const hasher = await bittensorViem.deployContract("MockFieldHasher");
+      const verifier = await bittensorViem.deployContract("MockInputVerifier");
+      const pool = await bittensorViem.deployContract("TAOConfluxia", [
+        verifier.address, hasher.address, poolDenomination, treeHeight, minerPool.address,
+      ]);
+      await minerPool.write.setWithdrawalFeeBps([10]);
+      assert.equal(await minerPool.read.protocolFee([999n * weiPerRao]), 0n);
+      assert.equal(await minerPool.read.protocolFee([poolDenomination]), weiPerRao);
+
+      await pool.write.deposit([word(1n)], { value: poolDenomination });
+      const root = await pool.read.getLastRoot();
+      const withdrawal = await pool.write.withdraw(withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address, 0n));
+      await bittensorViem.assertions.balancesHaveChanged(withdrawal, [
+        { address: minerPool.address, amount: weiPerRao },
+        { address: recipient.account.address, amount: poolDenomination - weiPerRao },
+      ]);
+
+      const settledFees = 2n * weiPerRao;
+      assert.equal(await minerPool.read.accruedProtocolFees(), settledFees);
+      const claim = await minerPool.write.claimProtocolFees();
+      await bittensorViem.assertions.emitWithArgs(claim, minerPool, "ProtocolFeesClaimed", [
+        getAddress(treasury.account.address), settledFees,
+      ]);
+      await bittensorViem.assertions.balancesHaveChanged(claim, [
+        { address: treasury.account.address, amount: settledFees },
+        { address: minerPool.address, amount: -settledFees },
+      ]);
+      assert.equal(await minerPool.read.accruedProtocolFees(), 0n);
+    });
+  }
 });

@@ -119,7 +119,7 @@ library Pairing {
 
     require(success, "pairing-opcode-failed");
 
-    return out[0] != 0;
+    return out[0] == 1;
   }
 }
 
@@ -127,6 +127,8 @@ contract Verifier {
   uint256 constant SNARK_SCALAR_FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
   uint256 constant PRIME_Q = 21888242871839275222246405745257275088696311157297823662689037894645226208583;
   using Pairing for *;
+
+  error InvalidProofLength(uint256 length);
 
   struct VerifyingKey {
     Pairing.G1Point alfa1;
@@ -166,6 +168,7 @@ contract Verifier {
     bytes memory proof,
     uint256[6] memory input
   ) public view returns (bool) {
+    if (proof.length != 8 * 32) revert InvalidProofLength(proof.length);
     uint256[8] memory p = abi.decode(proof, (uint256[8]));
 
     // Make sure that each element in the proof is less than the prime q
