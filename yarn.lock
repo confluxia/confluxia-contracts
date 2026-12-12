@@ -826,8 +826,8 @@ __metadata:
 
 "@openzeppelin/contracts@patch:@openzeppelin/contracts@npm%3A3.4.1#~/.yarn/patches/@openzeppelin-contracts-npm-3.4.1-994ce92f8a.patch":
   version: 3.4.1
-  resolution: "@openzeppelin/contracts@patch:@openzeppelin/contracts@npm%3A3.4.1#~/.yarn/patches/@openzeppelin-contracts-npm-3.4.1-994ce92f8a.patch::version=3.4.1&hash=523020"
-  checksum: 10c0/902a24bb9acfd91b6a0d203bec7b215ccf874afd8c64fe99395fdd996978727026ab87c7734d794a75380cf4223304cbf6261ede89331970a956574c5d568361
+  resolution: "@openzeppelin/contracts@patch:@openzeppelin/contracts@npm%3A3.4.1#~/.yarn/patches/@openzeppelin-contracts-npm-3.4.1-994ce92f8a.patch::version=3.4.1&hash=b53b24"
+  checksum: 10c0/0feb58669b1616d6ad06665883c4cc126338c489878b6f8b6de25aec46eb06385b3dea248b10a2fb60815594ac8a82fdf43a26ad2b76b1f34ed8f465042971b7
   languageName: node
   linkType: hard
 

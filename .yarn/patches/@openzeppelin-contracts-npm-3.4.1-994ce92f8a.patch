@@ -6,7 +6,7 @@ index fb432eddd0a773213b169b1ebd64b913da2f2c89..005b1af7195039400cef4f049b2b1d3d
  // SPDX-License-Identifier: MIT
  
 -pragma solidity >=0.6.0 <0.8.0;
-+pragma solidity ^0.9.0;
++pragma solidity ^0.8.24;
  
  import "../utils/Context.sol";
  /**
@@ -27,7 +27,7 @@ index 3d07c4aadbe1673fbabb847a0f18f9fdfa32cf43..b85dc7a7c29e50d8c154f7f1c99d219b
  // SPDX-License-Identifier: MIT
  
 -pragma solidity >=0.6.0 <0.8.0;
-+pragma solidity ^0.9.0;
++pragma solidity ^0.8.24;
  
  /*
   * @dev Provides information about the current execution context, including the
@@ -48,7 +48,7 @@ index 24c90c32f1b21ac6fe9e5940e78df21edb0acf9b..3ad26cc5860878c180f999d26e632284
  // SPDX-License-Identifier: MIT
  
 -pragma solidity >=0.6.0 <0.8.0;
-+pragma solidity ^0.9.0;
++pragma solidity ^0.8.24;
  
  /**
   * @dev Contract module that helps prevent reentrant calls to a function.

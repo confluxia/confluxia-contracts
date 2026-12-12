@@ -4,9 +4,9 @@ import { configVariable, defineConfig } from "hardhat/config";
 export default defineConfig({
   plugins: [hardhatToolboxViem],
   solidity: {
-    version: "0.9.0",
+    version: "0.8.24",
     settings: {
-      evmVersion: "paris",
+      evmVersion: "cancun",
       optimizer: { enabled: true, runs: 200 },
     },
   },

@@ -1,6 +1,6 @@
 # Confluxia contracts
 
-The build pins Solidity `0.9.0` and targets the Paris EVM to avoid newer opcodes on Bittensor. A Yarn patch makes the pinned OpenZeppelin `Ownable`, `Context`, and `ReentrancyGuard` compatible with Solidity 0.9.
+The build pins Solidity `0.8.24` and targets Cancun, matching Bittensor's documented deployment settings. A Yarn patch adapts the pinned OpenZeppelin `Ownable`, `Context`, and `ReentrancyGuard` to Solidity 0.8.24.
 
 Use Node.js 26 LTS. The repository includes Yarn 4.19.0, and `.yarnrc.yml` directs an existing Yarn launcher to that release. If your shell has no `yarn` command, you can run the same commands with `node .yarn/releases/yarn-4.19.0.cjs` in place of `yarn`.
 

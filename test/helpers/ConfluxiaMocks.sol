@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.9.0;
+pragma solidity ^0.8.24;
 
 import {IHasher} from "../../contracts/confluxia/MerkleTreeWithHistory.sol";
 import {Confluxia, IVerifier} from "../../contracts/confluxia/Confluxia.sol";

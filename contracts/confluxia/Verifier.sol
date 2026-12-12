@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.9.0;
+pragma solidity ^0.8.24;
 
 library Pairing {
   uint256 constant PRIME_Q = 21888242871839275222246405745257275088696311157297823662689037894645226208583;

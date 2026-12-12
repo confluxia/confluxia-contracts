@@ -1,7 +1,7 @@
 // Confluxia
 
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.9.0;
+pragma solidity ^0.8.24;
 
 import "./Confluxia.sol";
 import {ConfluxiaMinerPool} from "./ConfluxiaMinerPool.sol";
