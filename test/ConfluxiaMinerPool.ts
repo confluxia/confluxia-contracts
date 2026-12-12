@@ -23,13 +23,14 @@ const maxFee = denomination / 1_000n;
 const relayerFee = parseEther("0.01");
 const word = (value: bigint) => toHex(value, { size: 32 });
 
-async function deployPool() {
+async function deployPools() {
   const hasher = await viem.deployContract("MockFieldHasher");
   const verifier = await viem.deployContract("MockInputVerifier");
   const [deployer, owner, recipient, relayer, treasury] = await viem.getWalletClients();
-  const poolArgs = [verifier.address, hasher.address, denomination, 6, owner.account.address, treasury.account.address] as const;
-  const pool = await viem.deployContract("ConfluxiaMinerPool", poolArgs);
-  return { pool, poolArgs, deployer, owner, recipient, relayer, treasury };
+  const minerPool = await viem.deployContract("ConfluxiaMinerPool", [owner.account.address, treasury.account.address]);
+  const taoArgs = [verifier.address, hasher.address, denomination, 6, minerPool.address] as const;
+  const taoPool = await viem.deployContract("TAOConfluxia", taoArgs);
+  return { minerPool, taoPool, taoArgs, deployer, owner, recipient, relayer, treasury };
 }
 
 function withdrawalArgs(root: Hex, nullifier: Hex, recipient: Address, relayer: Address, fee = relayerFee) {
@@ -41,279 +42,400 @@ function withdrawalArgs(root: Hex, nullifier: Hex, recipient: Address, relayer: 
 
 describe("ConfluxiaMinerPool", () => {
   test("lets each EVM account select, replace, or clear its own hotkey", async () => {
-    const { pool, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
+    const { minerPool, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
     const userAddress = getAddress(recipient.account.address);
     const firstMiner = word(1n);
     const secondMiner = word(2n);
 
-    assert.equal(await pool.read.minerOf([userAddress]), zeroHash);
+    assert.equal(await minerPool.read.minerOf([userAddress]), zeroHash);
     await viem.assertions.emitWithArgs(
-      pool.write.setMiner([firstMiner], { account: recipient.account }),
-      pool, "MinerSelected", [userAddress, zeroHash, firstMiner],
+      minerPool.write.setMiner([firstMiner], { account: recipient.account }),
+      minerPool, "MinerSelected", [userAddress, zeroHash, firstMiner],
     );
-    await pool.write.setMiner([firstMiner], { account: relayer.account });
+    await minerPool.write.setMiner([firstMiner], { account: relayer.account });
     await viem.assertions.emitWithArgs(
-      pool.write.setMiner([secondMiner], { account: recipient.account }),
-      pool, "MinerSelected", [userAddress, firstMiner, secondMiner],
+      minerPool.write.setMiner([secondMiner], { account: recipient.account }),
+      minerPool, "MinerSelected", [userAddress, firstMiner, secondMiner],
     );
-    assert.equal(await pool.read.minerOf([userAddress]), secondMiner);
-    assert.equal(await pool.read.minerOf([relayer.account.address]), firstMiner);
+    assert.equal(await minerPool.read.minerOf([userAddress]), secondMiner);
+    assert.equal(await minerPool.read.minerOf([relayer.account.address]), firstMiner);
 
     await viem.assertions.emitWithArgs(
-      pool.write.setMiner([zeroHash], { account: recipient.account }),
-      pool, "MinerSelected", [userAddress, secondMiner, zeroHash],
+      minerPool.write.setMiner([zeroHash], { account: recipient.account }),
+      minerPool, "MinerSelected", [userAddress, secondMiner, zeroHash],
     );
-    assert.equal(await pool.read.minerOf([userAddress]), zeroHash);
+    assert.equal(await minerPool.read.minerOf([userAddress]), zeroHash);
   });
 
-  test("starts with a zero fee and lets only the owner set rates from zero through ten basis points", async () => {
-    const { pool, owner, recipient, treasury } = await networkHelpers.loadFixture(deployPool);
-    assert.equal(getAddress(await pool.read.owner()), getAddress(owner.account.address));
-    assert.equal(getAddress(await pool.read.feeTreasury()), getAddress(treasury.account.address));
-    assert.equal(await pool.read.withdrawalFeeBps(), 0);
-    assert.equal(await pool.read.protocolFee(), 0n);
-    assert.equal(await pool.read.MAX_WITHDRAWAL_FEE_BPS(), 10);
+  test("starts at zero and lets only the owner set the shared rate from zero to ten basis points", async () => {
+    const { minerPool, deployer, owner, recipient, treasury } = await networkHelpers.loadFixture(deployPools);
+    assert.equal(getAddress(await minerPool.read.owner()), getAddress(owner.account.address));
+    assert.equal(getAddress(await minerPool.read.feeTreasury()), getAddress(treasury.account.address));
+    assert.equal(await minerPool.read.withdrawalFeeBps(), 0);
+    assert.equal(await minerPool.read.protocolFee([denomination]), 0n);
+    assert.equal(await minerPool.read.MAX_WITHDRAWAL_FEE_BPS(), 10);
 
-    await viem.assertions.revertWithCustomError(
-      pool.write.setWithdrawalFeeBps([10], { account: recipient.account }), pool, "Unauthorized",
-    );
+    for (const { account } of [deployer, recipient, treasury]) {
+      await viem.assertions.revertWith(
+        minerPool.write.setWithdrawalFeeBps([10], { account }), "Ownable: caller is not the owner",
+      );
+    }
     await viem.assertions.revertWithCustomErrorWithArgs(
-      pool.write.setWithdrawalFeeBps([11], { account: owner.account }), pool, "FeeAboveMaximum", [11],
+      minerPool.write.setWithdrawalFeeBps([11], { account: owner.account }), minerPool, "FeeAboveMaximum", [11],
     );
     await viem.assertions.emitWithArgs(
-      pool.write.setWithdrawalFeeBps([10], { account: owner.account }), pool, "WithdrawalFeeUpdated", [0, 10],
+      minerPool.write.setWithdrawalFeeBps([10], { account: owner.account }),
+      minerPool, "WithdrawalFeeUpdated", [0, 10],
     );
-    assert.equal(await pool.read.protocolFee(), maxFee);
-    await pool.write.setWithdrawalFeeBps([0], { account: owner.account });
-    assert.equal(await pool.read.protocolFee(), 0n);
+    assert.equal(await minerPool.read.protocolFee([denomination]), maxFee);
+    await minerPool.write.setWithdrawalFeeBps([0], { account: owner.account });
+    assert.equal(await minerPool.read.protocolFee([denomination]), 0n);
   });
 
-  test("rejects zero owner, zero treasury, and the pool itself as treasury", async () => {
-    const { deployer, pool, poolArgs } = await networkHelpers.loadFixture(deployPool);
-    const [verifier, hasher, amount, height, owner, treasury] = poolArgs;
+  test("transfers control of the fee rate and treasury through OpenZeppelin ownership", async () => {
+    const { minerPool, owner, recipient, relayer, treasury } = await networkHelpers.loadFixture(deployPools);
+    const nextOwner = getAddress(recipient.account.address);
+    const nextTreasury = getAddress(relayer.account.address);
+    await viem.assertions.revertWith(
+      minerPool.write.transferOwnership([nextOwner], { account: treasury.account }), "Ownable: caller is not the owner",
+    );
+    await viem.assertions.revertWith(
+      minerPool.write.transferOwnership([zeroAddress], { account: owner.account }), "Ownable: new owner is the zero address",
+    );
+    await viem.assertions.emitWithArgs(
+      minerPool.write.transferOwnership([nextOwner], { account: owner.account }),
+      minerPool, "OwnershipTransferred", [getAddress(owner.account.address), nextOwner],
+    );
+    assert.equal(await minerPool.read.owner(), nextOwner);
+    await viem.assertions.revertWith(
+      minerPool.write.setWithdrawalFeeBps([5], { account: owner.account }), "Ownable: caller is not the owner",
+    );
+    await viem.assertions.revertWith(
+      minerPool.write.setFeeTreasury([nextTreasury], { account: owner.account }), "Ownable: caller is not the owner",
+    );
+    await minerPool.write.setWithdrawalFeeBps([5], { account: recipient.account });
+    assert.equal(await minerPool.read.withdrawalFeeBps(), 5);
+    await viem.assertions.emitWithArgs(
+      minerPool.write.setFeeTreasury([nextTreasury], { account: recipient.account }),
+      minerPool, "FeeTreasuryUpdated", [getAddress(treasury.account.address), nextTreasury],
+    );
+    assert.equal(await minerPool.read.feeTreasury(), nextTreasury);
+  });
+
+  test("freezes the fee rate and treasury when the owner renounces ownership", async () => {
+    const { minerPool, owner, recipient } = await networkHelpers.loadFixture(deployPools);
+    await minerPool.write.setWithdrawalFeeBps([5], { account: owner.account });
+    await viem.assertions.revertWith(
+      minerPool.write.renounceOwnership({ account: recipient.account }), "Ownable: caller is not the owner",
+    );
+    await viem.assertions.emitWithArgs(
+      minerPool.write.renounceOwnership({ account: owner.account }),
+      minerPool, "OwnershipTransferred", [getAddress(owner.account.address), zeroAddress],
+    );
+    assert.equal(await minerPool.read.owner(), zeroAddress);
+    await viem.assertions.revertWith(
+      minerPool.write.setWithdrawalFeeBps([0], { account: owner.account }), "Ownable: caller is not the owner",
+    );
+    await viem.assertions.revertWith(
+      minerPool.write.setFeeTreasury([recipient.account.address], { account: owner.account }),
+      "Ownable: caller is not the owner",
+    );
+    assert.equal(await minerPool.read.withdrawalFeeBps(), 5);
+  });
+
+  test("rejects a zero owner, a zero treasury, and its own address as treasury", async () => {
+    const { deployer, minerPool, owner, treasury } = await networkHelpers.loadFixture(deployPools);
     const account = deployer.account.address;
     const nonce = await publicClient.getTransactionCount({ address: account });
-    const newPoolAddress = getContractAddress({ from: account, nonce: BigInt(nonce) });
+    const ownAddress = getContractAddress({ from: account, nonce: BigInt(nonce) });
     const { bytecode } = await artifacts.readArtifact("ConfluxiaMinerPool");
     const cases = [
-      [zeroAddress, treasury, "InvalidOwner"],
-      [owner, zeroAddress, "InvalidTreasury"],
-      [owner, newPoolAddress, "InvalidTreasury"],
+      [zeroAddress, treasury.account.address, "InvalidOwner"],
+      [owner.account.address, zeroAddress, "InvalidTreasury"],
+      [owner.account.address, ownAddress, "InvalidTreasury"],
     ] as const;
 
     for (const [feeOwner, feeTreasury, expectedError] of cases) {
-      const data = encodeDeployData({
-        abi: pool.abi,
-        bytecode,
-        args: [verifier, hasher, amount, height, feeOwner, feeTreasury],
-      });
-      await viem.assertions.revertWithCustomError(publicClient.call({ account, data }), pool, expectedError);
+      const data = encodeDeployData({ abi: minerPool.abi, bytecode, args: [feeOwner, feeTreasury] });
+      await viem.assertions.revertWithCustomError(publicClient.call({ account, data }), minerPool, expectedError);
     }
   });
 
-  test("rounds down in wei and quotes the fee at uint256.max without overflow", async () => {
-    const { poolArgs, owner } = await networkHelpers.loadFixture(deployPool);
-    const [verifier, hasher, , height, ownerAddress, treasury] = poolArgs;
-    for (const [amount, expected] of [[999n, 0n], [1_501n, 1n], [maxUint256, maxUint256 / 1_000n]]) {
-      const pool = await viem.deployContract("ConfluxiaMinerPool", [verifier, hasher, amount, height, ownerAddress, treasury]);
-      await pool.write.setWithdrawalFeeBps([10], { account: owner.account });
-      assert.equal(await pool.read.protocolFee(), expected);
+  test("rejects treasury updates by non-owners and invalid treasury addresses", async () => {
+    const { minerPool, owner, recipient, treasury } = await networkHelpers.loadFixture(deployPools);
+    await viem.assertions.revertWith(
+      minerPool.write.setFeeTreasury([recipient.account.address], { account: treasury.account }),
+      "Ownable: caller is not the owner",
+    );
+    for (const address of [zeroAddress, minerPool.address]) {
+      await viem.assertions.revertWithCustomError(
+        minerPool.write.setFeeTreasury([address], { account: owner.account }), minerPool, "InvalidTreasury",
+      );
     }
+    assert.equal(getAddress(await minerPool.read.feeTreasury()), getAddress(treasury.account.address));
+  });
+
+  test("recovers accrued fees by replacing a treasury that rejects payment", async () => {
+    const { minerPool, taoPool, owner, recipient, relayer, treasury } = await networkHelpers.loadFixture(deployPools);
+    const refusingTreasury = await viem.deployContract("BadRecipient");
+    const initialTreasury = getAddress(treasury.account.address);
+    const nextTreasury = getAddress(relayer.account.address);
+
+    await minerPool.write.setWithdrawalFeeBps([10], { account: owner.account });
+    await taoPool.write.deposit([word(1n)], { value: denomination });
+    const root = await taoPool.read.getLastRoot();
+    await taoPool.write.withdraw(withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address));
+    await viem.assertions.emitWithArgs(
+      minerPool.write.setFeeTreasury([refusingTreasury.address], { account: owner.account }),
+      minerPool, "FeeTreasuryUpdated", [initialTreasury, getAddress(refusingTreasury.address)],
+    );
+    await viem.assertions.revertWithCustomError(minerPool.write.claimProtocolFees(), minerPool, "TreasuryTransferFailed");
+    assert.equal(await minerPool.read.accruedProtocolFees(), maxFee);
+
+    await minerPool.write.setFeeTreasury([nextTreasury], { account: owner.account });
+    assert.equal(await minerPool.read.accruedProtocolFees(), maxFee);
+    const claim = await minerPool.write.claimProtocolFees({ account: recipient.account });
+    await viem.assertions.emitWithArgs(claim, minerPool, "ProtocolFeesClaimed", [nextTreasury, maxFee]);
+    await viem.assertions.balancesHaveChanged(claim, [
+      { address: initialTreasury, amount: 0n },
+      { address: refusingTreasury.address, amount: 0n },
+      { address: nextTreasury, amount: maxFee },
+    ]);
+    assert.equal(await minerPool.read.accruedProtocolFees(), 0n);
+  });
+
+  test("records the actual claim recipient when the treasury updates its address during payment", async () => {
+    const { treasury } = await networkHelpers.loadFixture(deployPools);
+    const rotatingTreasury = await viem.deployContract("RotatingFeeTreasury");
+    const minerPool = await viem.deployContract("ConfluxiaMinerPool", [rotatingTreasury.address, rotatingTreasury.address]);
+    const newTreasury = getAddress(treasury.account.address);
+    const claimRecipient = getAddress(rotatingTreasury.address);
+    await rotatingTreasury.write.configure([minerPool.address, newTreasury]);
+    await minerPool.write.accrueProtocolFee({ value: maxFee });
+
+    const claim = await minerPool.write.claimProtocolFees();
+    await viem.assertions.emitWithArgs(claim, minerPool, "FeeTreasuryUpdated", [claimRecipient, newTreasury]);
+    await viem.assertions.emitWithArgs(claim, minerPool, "ProtocolFeesClaimed", [claimRecipient, maxFee]);
+    await viem.assertions.balancesHaveChanged(claim, [
+      { address: claimRecipient, amount: maxFee },
+      { address: newTreasury, amount: 0n },
+    ]);
+    assert.equal(await minerPool.read.feeTreasury(), newTreasury);
+    assert.equal(await minerPool.read.accruedProtocolFees(), 0n);
+  });
+
+  test("rounds fee quotes down and handles uint256.max without overflow", async () => {
+    const { minerPool, owner } = await networkHelpers.loadFixture(deployPools);
+    await minerPool.write.setWithdrawalFeeBps([10], { account: owner.account });
+    for (const [amount, expected] of [[0n, 0n], [999n, 0n], [1_501n, 1n], [maxUint256, maxUint256 / 1_000n]]) {
+      assert.equal(await minerPool.read.protocolFee([amount]), expected);
+    }
+  });
+
+  test("rejects a fee contribution without native currency", async () => {
+    const { minerPool } = await networkHelpers.loadFixture(deployPools);
+    await viem.assertions.revertWithCustomError(minerPool.write.accrueProtocolFee(), minerPool, "EmptyProtocolFee");
+    assert.equal(await minerPool.read.accruedProtocolFees(), 0n);
+  });
+
+  test("aggregates fees from two denominations while each TAO pool keeps its own deposits and notes", async () => {
+    const { minerPool, taoPool, taoArgs, owner, recipient, relayer, treasury } = await networkHelpers.loadFixture(deployPools);
+    const [verifier, hasher, , height] = taoArgs;
+    const largerDenomination = parseEther("10");
+    const largerPool = await viem.deployContract(
+      "TAOConfluxia", [verifier, hasher, largerDenomination, height, minerPool.address],
+    );
+    const recipientAddress = recipient.account.address;
+    const relayerAddress = relayer.account.address;
+    const treasuryAddress = getAddress(treasury.account.address);
+    const miner = word(5n);
+    await minerPool.write.setMiner([miner], { account: recipient.account });
+    for (const pool of [taoPool, largerPool]) {
+      const shared = await viem.getContractAt("ConfluxiaMinerPool", await pool.read.minerPool());
+      assert.equal(getAddress(shared.address), getAddress(minerPool.address));
+      assert.equal(await shared.read.minerOf([recipientAddress]), miner);
+    }
+
+    await taoPool.write.deposit([word(1n)], { value: denomination });
+    await taoPool.write.deposit([word(2n)], { value: denomination });
+    await largerPool.write.deposit([word(3n)], { value: largerDenomination });
+    const root = await taoPool.read.getLastRoot();
+    const largerRoot = await largerPool.read.getLastRoot();
+    assert.equal(await largerPool.read.isKnownRoot([root]), false);
+    await minerPool.write.setWithdrawalFeeBps([10], { account: owner.account });
+
+    const nullifier = word(11n);
+    const first = await taoPool.write.withdraw(withdrawalArgs(root, nullifier, recipientAddress, relayerAddress));
+    await viem.assertions.emitWithArgs(first, minerPool, "ProtocolFeeAccrued", [getAddress(taoPool.address), maxFee]);
+    await viem.assertions.balancesHaveChanged(first, [
+      { address: taoPool.address, amount: -denomination },
+      { address: largerPool.address, amount: 0n },
+      { address: minerPool.address, amount: maxFee },
+      { address: recipientAddress, amount: denomination - maxFee - relayerFee },
+      { address: relayerAddress, amount: relayerFee },
+      { address: treasuryAddress, amount: 0n },
+    ]);
+    assert.equal(await taoPool.read.isSpent([nullifier]), true);
+    assert.equal(await largerPool.read.isSpent([nullifier]), false);
+
+    const largerFee = largerDenomination / 1_000n;
+    const second = await largerPool.write.withdraw(withdrawalArgs(largerRoot, word(12n), recipientAddress, relayerAddress));
+    await viem.assertions.emitWithArgs(second, minerPool, "ProtocolFeeAccrued", [getAddress(largerPool.address), largerFee]);
+    await viem.assertions.balancesHaveChanged(second, [
+      { address: largerPool.address, amount: -largerDenomination },
+      { address: minerPool.address, amount: largerFee },
+      { address: recipientAddress, amount: largerDenomination - largerFee - relayerFee },
+    ]);
+
+    await minerPool.write.setWithdrawalFeeBps([0], { account: owner.account });
+    const combinedFees = maxFee + largerFee;
+    assert.equal(await minerPool.read.accruedProtocolFees(), combinedFees);
+    const claim = await minerPool.write.claimProtocolFees({ account: recipient.account });
+    await viem.assertions.emitWithArgs(claim, minerPool, "ProtocolFeesClaimed", [treasuryAddress, combinedFees]);
+    await viem.assertions.balancesHaveChanged(claim, [
+      { address: treasuryAddress, amount: combinedFees },
+      { address: minerPool.address, amount: -combinedFees },
+    ]);
+    assert.equal(await minerPool.read.accruedProtocolFees(), 0n);
+    assert.equal(await publicClient.getBalance({ address: taoPool.address }), denomination);
+
+    const third = await taoPool.write.withdraw(withdrawalArgs(root, word(13n), recipientAddress, relayerAddress));
+    await viem.assertions.balancesHaveChanged(third, [
+      { address: taoPool.address, amount: -denomination },
+      { address: recipientAddress, amount: denomination - relayerFee },
+    ]);
+    assert.equal(await minerPool.read.accruedProtocolFees(), 0n);
   });
 
   test("charges zero wei below the rounding threshold and one wei at the threshold", async () => {
-    const { poolArgs, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
-    const [verifier, hasher, , height, ownerAddress, treasury] = poolArgs;
-    const recipientAddress = recipient.account.address;
+    const { minerPool, taoArgs, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
+    const [verifier, hasher, , height] = taoArgs;
+    await minerPool.write.setWithdrawalFeeBps([10], { account: owner.account });
     for (const [amount, expectedFee] of [[999n, 0n], [1_000n, 1n]]) {
-      const pool = await viem.deployContract("ConfluxiaMinerPool", [verifier, hasher, amount, height, ownerAddress, treasury]);
-      await pool.write.setWithdrawalFeeBps([10], { account: owner.account });
+      const pool = await viem.deployContract("TAOConfluxia", [verifier, hasher, amount, height, minerPool.address]);
       await pool.write.deposit([word(1n)], { value: amount });
       const root = await pool.read.getLastRoot();
-      const hash = await pool.write.withdraw(withdrawalArgs(root, word(11n), recipientAddress, relayer.account.address, 0n));
+      const withdrawal = withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address, 0n);
+      const hash = await pool.write.withdraw(withdrawal);
       await viem.assertions.balancesHaveChanged(hash, [
-        { address: recipientAddress, amount: amount - expectedFee },
-        { address: pool.address, amount: expectedFee - amount },
+        { address: recipient.account.address, amount: amount - expectedFee },
+        { address: pool.address, amount: -amount },
+        { address: minerPool.address, amount: expectedFee },
       ]);
-      assert.equal(await pool.read.accruedProtocolFees(), expectedFee);
-
+      assert.equal(await minerPool.read.accruedProtocolFees(), expectedFee);
       const { logs } = await publicClient.waitForTransactionReceipt({ hash });
-      const events = parseEventLogs({ abi: pool.abi, logs, eventName: "ProtocolFeeAccrued" });
+      const events = parseEventLogs({ abi: minerPool.abi, logs, eventName: "ProtocolFeeAccrued" });
       assert.deepEqual(events.map((event) => event.args.amount), expectedFee === 0n ? [] : [expectedFee]);
     }
   });
 
-  test("applies the fee in force at withdrawal and keeps earlier accruals at their original amounts", async () => {
-    const { pool, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
+  test("applies the rate in force at withdrawal and preserves earlier fee accruals", async () => {
+    const { minerPool, taoPool, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
     const recipientAddress = recipient.account.address;
     const relayerAddress = relayer.account.address;
-    await pool.write.deposit([word(1n)], { value: denomination });
-    await pool.write.deposit([word(2n)], { value: denomination });
-    const root = await pool.read.getLastRoot();
+    const poolAddress = getAddress(taoPool.address);
+    await taoPool.write.deposit([word(1n)], { value: denomination });
+    await taoPool.write.deposit([word(2n)], { value: denomination });
+    const root = await taoPool.read.getLastRoot();
     const first = withdrawalArgs(root, word(11n), recipientAddress, relayerAddress);
     const second = withdrawalArgs(root, word(12n), recipientAddress, relayerAddress);
 
-    await pool.write.setWithdrawalFeeBps([1], { account: owner.account });
+    await minerPool.write.setWithdrawalFeeBps([1], { account: owner.account });
     const firstFee = denomination / 10_000n;
-    await viem.assertions.emitWithArgs(pool.write.withdraw(first), pool, "ProtocolFeeAccrued", [firstFee]);
-
     await viem.assertions.emitWithArgs(
-      pool.write.setWithdrawalFeeBps([5], { account: owner.account }), pool, "WithdrawalFeeUpdated", [1, 5],
+      taoPool.write.withdraw(first), minerPool, "ProtocolFeeAccrued", [poolAddress, firstFee],
     );
-    await viem.assertions.revertWith(pool.write.withdraw(first), "The note has been already spent");
-    assert.equal(await pool.read.accruedProtocolFees(), firstFee);
+    await minerPool.write.setWithdrawalFeeBps([5], { account: owner.account });
+    await viem.assertions.revertWith(taoPool.write.withdraw(first), "The note has been already spent");
+    assert.equal(await minerPool.read.accruedProtocolFees(), firstFee);
 
     const secondFee = 5n * firstFee;
-    const hash = await pool.write.withdraw(second);
-    await viem.assertions.emitWithArgs(hash, pool, "ProtocolFeeAccrued", [secondFee]);
-    await viem.assertions.balancesHaveChanged(hash, [
-      { address: recipientAddress, amount: denomination - relayerFee - secondFee },
-    ]);
-    assert.equal(await pool.read.accruedProtocolFees(), firstFee + secondFee);
-  });
-
-  test("accrues only the protocol fee and lets anyone pay it out to the fixed treasury", async () => {
-    const { pool, owner, recipient, relayer, treasury } = await networkHelpers.loadFixture(deployPool);
-    const recipientAddress = recipient.account.address;
-    const relayerAddress = relayer.account.address;
-    const treasuryAddress = getAddress(treasury.account.address);
-    await viem.assertions.revertWithCustomError(pool.write.claimProtocolFees(), pool, "NoFeesToClaim");
-    for (const leaf of [word(1n), word(2n), word(3n)]) {
-      await pool.write.deposit([leaf], { value: denomination });
-    }
-    const root = await pool.read.getLastRoot();
-    await pool.write.setWithdrawalFeeBps([10], { account: owner.account });
-
-    for (const nullifier of [word(11n), word(12n)]) {
-      const hash = await pool.write.withdraw(withdrawalArgs(root, nullifier, recipientAddress, relayerAddress));
-      await viem.assertions.emitWithArgs(hash, pool, "ProtocolFeeAccrued", [maxFee]);
-      await viem.assertions.balancesHaveChanged(hash, [
-        { address: pool.address, amount: maxFee - denomination },
-        { address: recipientAddress, amount: denomination - maxFee - relayerFee },
-        { address: relayerAddress, amount: relayerFee },
-        { address: treasuryAddress, amount: 0n },
-      ]);
-    }
-
-    await pool.write.setWithdrawalFeeBps([0], { account: owner.account });
-    assert.equal(await pool.read.accruedProtocolFees(), 2n * maxFee);
-    const sweep = await pool.write.claimProtocolFees({ account: recipient.account });
-    await viem.assertions.emitWithArgs(sweep, pool, "ProtocolFeesClaimed", [treasuryAddress, 2n * maxFee]);
-    await viem.assertions.balancesHaveChanged(sweep, [
-      { address: treasuryAddress, amount: 2n * maxFee },
-      { address: pool.address, amount: -2n * maxFee },
-    ]);
-    assert.equal(await pool.read.accruedProtocolFees(), 0n);
-    assert.equal(await publicClient.getBalance({ address: pool.address }), denomination);
-
-    const withdrawal = await pool.write.withdraw(withdrawalArgs(root, word(13n), recipientAddress, relayerAddress));
-    await viem.assertions.balancesHaveChanged(withdrawal, [
-      { address: pool.address, amount: -denomination },
-      { address: recipientAddress, amount: denomination - relayerFee },
-    ]);
-    assert.equal(await pool.read.accruedProtocolFees(), 0n);
+    const hash = await taoPool.write.withdraw(second);
+    await viem.assertions.emitWithArgs(hash, minerPool, "ProtocolFeeAccrued", [poolAddress, secondFee]);
+    await viem.assertions.balancesHaveChanged(hash, [{ address: recipientAddress, amount: denomination - relayerFee - secondFee }]);
+    assert.equal(await minerPool.read.accruedProtocolFees(), firstFee + secondFee);
   });
 
   test("rejects combined fees above the denomination and accepts the exact bound", async () => {
-    const { pool, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
-    await pool.write.deposit([word(1n)], { value: denomination });
-    const root = await pool.read.getLastRoot();
+    const { minerPool, taoPool, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
+    await taoPool.write.deposit([word(1n)], { value: denomination });
+    const root = await taoPool.read.getLastRoot();
     const nullifier = word(11n);
-    await pool.write.setWithdrawalFeeBps([10], { account: owner.account });
+    await minerPool.write.setWithdrawalFeeBps([10], { account: owner.account });
     const maximumRelayerFee = denomination - maxFee;
     const args = (fee: bigint) => withdrawalArgs(root, nullifier, recipient.account.address, relayer.account.address, fee);
     await viem.assertions.revertWithCustomError(
-      pool.write.withdraw(args(maximumRelayerFee + 1n)), pool, "CombinedFeesExceedDenomination",
+      taoPool.write.withdraw(args(maximumRelayerFee + 1n)), taoPool, "CombinedFeesExceedDenomination",
     );
-    assert.equal(await pool.read.isSpent([nullifier]), false);
-    assert.equal(await pool.read.accruedProtocolFees(), 0n);
+    assert.equal(await taoPool.read.isSpent([nullifier]), false);
+    assert.equal(await minerPool.read.accruedProtocolFees(), 0n);
 
-    const hash = await pool.write.withdraw(args(maximumRelayerFee));
+    const hash = await taoPool.write.withdraw(args(maximumRelayerFee));
     await viem.assertions.balancesHaveChanged(hash, [
       { address: relayer.account.address, amount: maximumRelayerFee },
       { address: recipient.account.address, amount: 0n },
+      { address: minerPool.address, amount: maxFee },
     ]);
-    assert.equal(await pool.read.isSpent([nullifier]), true);
-    assert.equal(await pool.read.accruedProtocolFees(), maxFee);
+    assert.equal(await taoPool.read.isSpent([nullifier]), true);
+    assert.equal(await minerPool.read.accruedProtocolFees(), maxFee);
   });
 
-  test("rolls back a failed withdrawal and keeps earned fees when the treasury rejects payment", async () => {
-    const { poolArgs, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
-    const badRecipient = await viem.deployContract("BadRecipient");
-    const [verifier, hasher, amount, height, ownerAddress] = poolArgs;
-    const pool = await viem.deployContract(
-      "ConfluxiaMinerPool", [verifier, hasher, amount, height, ownerAddress, badRecipient.address],
-    );
-    await pool.write.setWithdrawalFeeBps([10], { account: owner.account });
-    await pool.write.deposit([word(1n)], { value: denomination });
-    const root = await pool.read.getLastRoot();
-    const nullifier = word(11n);
-    await viem.assertions.revertWith(
-      pool.write.withdraw(withdrawalArgs(root, nullifier, recipient.account.address, badRecipient.address)),
-      "payment to _relayer did not go thru",
-    );
-    assert.equal(await pool.read.accruedProtocolFees(), 0n);
-    assert.equal(await pool.read.isSpent([nullifier]), false);
-
-    await pool.write.withdraw(withdrawalArgs(root, nullifier, recipient.account.address, relayer.account.address));
-    await viem.assertions.revertWithCustomError(pool.write.claimProtocolFees(), pool, "TreasuryTransferFailed");
-    assert.equal(await pool.read.accruedProtocolFees(), maxFee);
-    assert.equal(await publicClient.getBalance({ address: pool.address }), maxFee);
-  });
-
-  test("preserves earlier fees and leaves the note unspent when proof validation or recipient payout fails", async () => {
-    const { pool, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
+  test("rolls back forwarded fees and preserves earlier accruals when a withdrawal fails", async () => {
+    const { minerPool, taoPool, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
     const badRecipient = await viem.deployContract("BadRecipient");
     const recipientAddress = recipient.account.address;
     const relayerAddress = relayer.account.address;
-    await pool.write.setWithdrawalFeeBps([10], { account: owner.account });
-    await pool.write.deposit([word(1n)], { value: denomination });
-    await pool.write.deposit([word(2n)], { value: denomination });
-    const root = await pool.read.getLastRoot();
-    await pool.write.withdraw(withdrawalArgs(root, word(11n), recipientAddress, relayerAddress));
+    await minerPool.write.setWithdrawalFeeBps([10], { account: owner.account });
+    await taoPool.write.deposit([word(1n)], { value: denomination });
+    await taoPool.write.deposit([word(2n)], { value: denomination });
+    const root = await taoPool.read.getLastRoot();
+    await taoPool.write.withdraw(withdrawalArgs(root, word(11n), recipientAddress, relayerAddress));
 
     const nullifier = word(12n);
-    const [, ...inputs] = withdrawalArgs(root, nullifier, recipientAddress, relayerAddress);
-    await viem.assertions.revertWith(pool.write.withdraw(["0x", ...inputs]), "Invalid withdraw proof");
-    const rejectedPayout = withdrawalArgs(root, nullifier, badRecipient.address, relayerAddress);
-    await viem.assertions.revertWith(pool.write.withdraw(rejectedPayout), "payment to _recipient did not go thru");
-    assert.equal(await pool.read.isSpent([nullifier]), false);
-    assert.equal(await pool.read.accruedProtocolFees(), maxFee);
-    assert.equal(await publicClient.getBalance({ address: pool.address }), denomination + maxFee);
+    const valid = withdrawalArgs(root, nullifier, recipientAddress, relayerAddress);
+    const [, ...inputs] = valid;
+    const rejectedRecipient = withdrawalArgs(root, nullifier, badRecipient.address, relayerAddress);
+    const rejectedRelayer = withdrawalArgs(root, nullifier, recipientAddress, badRecipient.address);
+    await viem.assertions.revertWith(taoPool.write.withdraw(["0x", ...inputs]), "Invalid withdraw proof");
+    await viem.assertions.revertWith(taoPool.write.withdraw(rejectedRecipient), "payment to _recipient did not go thru");
+    await viem.assertions.revertWith(taoPool.write.withdraw(rejectedRelayer), "payment to _relayer did not go thru");
+    assert.equal(await taoPool.read.isSpent([nullifier]), false);
+    assert.equal(await minerPool.read.accruedProtocolFees(), maxFee);
+    assert.equal(await publicClient.getBalance({ address: minerPool.address }), maxFee);
+    assert.equal(await publicClient.getBalance({ address: taoPool.address }), denomination);
 
-    await pool.write.withdraw(withdrawalArgs(root, nullifier, recipientAddress, relayerAddress));
-    assert.equal(await pool.read.isSpent([nullifier]), true);
-    assert.equal(await pool.read.accruedProtocolFees(), 2n * maxFee);
+    await taoPool.write.withdraw(valid);
+    assert.equal(await taoPool.read.isSpent([nullifier]), true);
+    assert.equal(await minerPool.read.accruedProtocolFees(), 2n * maxFee);
   });
 
   test("retries a failed treasury claim, blocks reentry, and pays only tracked fees", async () => {
-    const { poolArgs, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
+    const { taoArgs, owner, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
     const treasury = await viem.deployContract("ReentrantFeeTreasury");
-    const [verifier, hasher, amount, height, ownerAddress] = poolArgs;
-    const pool = await viem.deployContract(
-      "ConfluxiaMinerPool", [verifier, hasher, amount, height, ownerAddress, treasury.address],
-    );
+    const minerPool = await viem.deployContract("ConfluxiaMinerPool", [owner.account.address, treasury.address]);
+    const [verifier, hasher, amount, height] = taoArgs;
+    const taoPool = await viem.deployContract("TAOConfluxia", [verifier, hasher, amount, height, minerPool.address]);
     const excessBalance = 7n;
-    await networkHelpers.setBalance(pool.address, excessBalance);
-    await viem.assertions.revertWithCustomError(pool.write.claimProtocolFees(), pool, "NoFeesToClaim");
+    await networkHelpers.setBalance(minerPool.address, excessBalance);
+    await viem.assertions.revertWithCustomError(minerPool.write.claimProtocolFees(), minerPool, "NoFeesToClaim");
 
-    await pool.write.setWithdrawalFeeBps([10], { account: owner.account });
-    await pool.write.deposit([word(1n)], { value: denomination });
-    const root = await pool.read.getLastRoot();
-    await pool.write.withdraw(withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address));
-    await viem.assertions.revertWithCustomError(pool.write.claimProtocolFees(), pool, "TreasuryTransferFailed");
-    assert.equal(await pool.read.accruedProtocolFees(), maxFee);
+    await minerPool.write.setWithdrawalFeeBps([10], { account: owner.account });
+    await taoPool.write.deposit([word(1n)], { value: denomination });
+    const root = await taoPool.read.getLastRoot();
+    await taoPool.write.withdraw(withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address));
+    await viem.assertions.revertWithCustomError(minerPool.write.claimProtocolFees(), minerPool, "TreasuryTransferFailed");
+    assert.equal(await minerPool.read.accruedProtocolFees(), maxFee);
     assert.equal(await publicClient.getBalance({ address: treasury.address }), 0n);
 
-    await treasury.write.acceptPaymentsFrom([pool.address]);
-    const claim = await pool.write.claimProtocolFees();
+    await treasury.write.acceptPaymentsFrom([minerPool.address]);
+    const claim = await minerPool.write.claimProtocolFees();
     await viem.assertions.balancesHaveChanged(claim, [
       { address: treasury.address, amount: maxFee },
-      { address: pool.address, amount: -maxFee },
+      { address: minerPool.address, amount: -maxFee },
     ]);
     assert.equal(await treasury.read.reentryError(), "ReentrancyGuard: reentrant call");
-    assert.equal(await pool.read.accruedProtocolFees(), 0n);
-    assert.equal(await publicClient.getBalance({ address: pool.address }), excessBalance);
-    await viem.assertions.revertWithCustomError(pool.write.claimProtocolFees(), pool, "NoFeesToClaim");
+    assert.equal(await minerPool.read.accruedProtocolFees(), 0n);
+    assert.equal(await publicClient.getBalance({ address: minerPool.address }), excessBalance);
+    await viem.assertions.revertWithCustomError(minerPool.write.claimProtocolFees(), minerPool, "NoFeesToClaim");
   });
 });

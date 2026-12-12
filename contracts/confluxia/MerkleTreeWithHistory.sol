@@ -9,7 +9,7 @@ interface IHasher {
 
 contract MerkleTreeWithHistory {
   uint256 public constant FIELD_SIZE = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
-  uint256 public constant ZERO_VALUE = 21663839004416932945382355908790599225266501822907911457504978515578255421292; // = keccak256("tornado") % FIELD_SIZE
+  uint256 public constant ZERO_VALUE = uint256(keccak256("confluxia")) % FIELD_SIZE;
   IHasher public immutable hasher;
 
   uint32 public levels;
@@ -112,40 +112,40 @@ contract MerkleTreeWithHistory {
     return roots[currentRootIndex];
   }
 
-  /// @dev provides Zero (Empty) elements for a MiMC MerkleTree. Up to 32 levels
+  /// @dev Each empty node above level zero is the MiMC hash of the previous node with itself.
   function zeros(uint256 i) public pure returns (bytes32) {
-    if (i == 0) return bytes32(0x2fe54c60d3acabf3343a35b6eba15db4821b340f76e741e2249685ed4899af6c);
-    else if (i == 1) return bytes32(0x256a6135777eee2fd26f54b8b7037a25439d5235caee224154186d2b8a52e31d);
-    else if (i == 2) return bytes32(0x1151949895e82ab19924de92c40a3d6f7bcb60d92b00504b8199613683f0c200);
-    else if (i == 3) return bytes32(0x20121ee811489ff8d61f09fb89e313f14959a0f28bb428a20dba6b0b068b3bdb);
-    else if (i == 4) return bytes32(0x0a89ca6ffa14cc462cfedb842c30ed221a50a3d6bf022a6a57dc82ab24c157c9);
-    else if (i == 5) return bytes32(0x24ca05c2b5cd42e890d6be94c68d0689f4f21c9cec9c0f13fe41d566dfb54959);
-    else if (i == 6) return bytes32(0x1ccb97c932565a92c60156bdba2d08f3bf1377464e025cee765679e604a7315c);
-    else if (i == 7) return bytes32(0x19156fbd7d1a8bf5cba8909367de1b624534ebab4f0f79e003bccdd1b182bdb4);
-    else if (i == 8) return bytes32(0x261af8c1f0912e465744641409f622d466c3920ac6e5ff37e36604cb11dfff80);
-    else if (i == 9) return bytes32(0x0058459724ff6ca5a1652fcbc3e82b93895cf08e975b19beab3f54c217d1c007);
-    else if (i == 10) return bytes32(0x1f04ef20dee48d39984d8eabe768a70eafa6310ad20849d4573c3c40c2ad1e30);
-    else if (i == 11) return bytes32(0x1bea3dec5dab51567ce7e200a30f7ba6d4276aeaa53e2686f962a46c66d511e5);
-    else if (i == 12) return bytes32(0x0ee0f941e2da4b9e31c3ca97a40d8fa9ce68d97c084177071b3cb46cd3372f0f);
-    else if (i == 13) return bytes32(0x1ca9503e8935884501bbaf20be14eb4c46b89772c97b96e3b2ebf3a36a948bbd);
-    else if (i == 14) return bytes32(0x133a80e30697cd55d8f7d4b0965b7be24057ba5dc3da898ee2187232446cb108);
-    else if (i == 15) return bytes32(0x13e6d8fc88839ed76e182c2a779af5b2c0da9dd18c90427a644f7e148a6253b6);
-    else if (i == 16) return bytes32(0x1eb16b057a477f4bc8f572ea6bee39561098f78f15bfb3699dcbb7bd8db61854);
-    else if (i == 17) return bytes32(0x0da2cb16a1ceaabf1c16b838f7a9e3f2a3a3088d9e0a6debaa748114620696ea);
-    else if (i == 18) return bytes32(0x24a3b3d822420b14b5d8cb6c28a574f01e98ea9e940551d2ebd75cee12649f9d);
-    else if (i == 19) return bytes32(0x198622acbd783d1b0d9064105b1fc8e4d8889de95c4c519b3f635809fe6afc05);
-    else if (i == 20) return bytes32(0x29d7ed391256ccc3ea596c86e933b89ff339d25ea8ddced975ae2fe30b5296d4);
-    else if (i == 21) return bytes32(0x19be59f2f0413ce78c0c3703a3a5451b1d7f39629fa33abd11548a76065b2967);
-    else if (i == 22) return bytes32(0x1ff3f61797e538b70e619310d33f2a063e7eb59104e112e95738da1254dc3453);
-    else if (i == 23) return bytes32(0x10c16ae9959cf8358980d9dd9616e48228737310a10e2b6b731c1a548f036c48);
-    else if (i == 24) return bytes32(0x0ba433a63174a90ac20992e75e3095496812b652685b5e1a2eae0b1bf4e8fcd1);
-    else if (i == 25) return bytes32(0x019ddb9df2bc98d987d0dfeca9d2b643deafab8f7036562e627c3667266a044c);
-    else if (i == 26) return bytes32(0x2d3c88b23175c5a5565db928414c66d1912b11acf974b2e644caaac04739ce99);
-    else if (i == 27) return bytes32(0x2eab55f6ae4e66e32c5189eed5c470840863445760f5ed7e7b69b2a62600f354);
-    else if (i == 28) return bytes32(0x002df37a2642621802383cf952bf4dd1f32e05433beeb1fd41031fb7eace979d);
-    else if (i == 29) return bytes32(0x104aeb41435db66c3e62feccc1d6f5d98d0a0ed75d1374db457cf462e3a1f427);
-    else if (i == 30) return bytes32(0x1f3c6fd858e9a7d4b0d1f38e256a09d81d5a5e3c963987e2d4b814cfab7c6ebb);
-    else if (i == 31) return bytes32(0x2c7a07d20dff79d01fecedc1134284a8d08436606c93693b67e333f671bf69cc);
+    if (i == 0) return bytes32(ZERO_VALUE);
+    else if (i == 1) return bytes32(0x1836cf16b6e2f953c007c1297d39c1fe71816f1d909bb7649a220bcf9ab2e8e1);
+    else if (i == 2) return bytes32(0x288a160f36e3fa405a0c6ac5dacd61133d979d9093f2017b0ae5a780230243c9);
+    else if (i == 3) return bytes32(0x257a9eb4ac833fb42ebafc4f08a6f5bb6910a8cb41166e04e593af0861f1bf07);
+    else if (i == 4) return bytes32(0x2319c0be2ca89ed198233a2db8300161bdc65d97fc10f342dfd2fcead6c2c5e3);
+    else if (i == 5) return bytes32(0x02b6f24e32ad8758f81298a289c35079d2da06f17064131417d4c5bfeb2111a9);
+    else if (i == 6) return bytes32(0x15a03d673eb0b1344a3d881134a2b760a09ddcf6226a6d87394306ddef373eb4);
+    else if (i == 7) return bytes32(0x19f4b02e13f113f93dbb74705b73c65bd8d3c184622c1cd1a1758dd25721973f);
+    else if (i == 8) return bytes32(0x1bca38fcb3fcb62a0e400d10ab32d12657165c31e9cf76b1417b6dcea20416b0);
+    else if (i == 9) return bytes32(0x293cb7fa7a024df4486bcf013cf06f5b80079615c078de65e6aa70ccabedf6d7);
+    else if (i == 10) return bytes32(0x11f4dc57516746261f84d0c199eed2b104fac8a023ad183b5f23c124d6bff8ba);
+    else if (i == 11) return bytes32(0x1e6cfa03e33b6a9766903f2eb4d3f6daa19948b780a4ec3e2ce3b7fd9db6b859);
+    else if (i == 12) return bytes32(0x22cb581d72dd6b6c672253f984c32f31cfcfcb20f80687f83c28fcda7bfffbae);
+    else if (i == 13) return bytes32(0x187720180b5201e39bed8bfbe66dd9f3e8f2c69ea5c6901ae4c675f4e946b36f);
+    else if (i == 14) return bytes32(0x0886363014c1e604fef306549cd5248f40f9fac92ba622cbe43853b9af76dc7a);
+    else if (i == 15) return bytes32(0x15506b1c26367f67b3cfd8d84261e0325cef43cc99cfc25f317745024523285e);
+    else if (i == 16) return bytes32(0x2e04fcdf5f154a0420953df0aae023b52e4bfed75a37966e4aa240219f1880af);
+    else if (i == 17) return bytes32(0x0d96e86711634347602bd23fdecfb6a8c62faf89159454a4c9c051a5ebd7a6f8);
+    else if (i == 18) return bytes32(0x0c7d140d1d353d6fe30f36752471835e3788dd7ce67de3a394fae3c0a3a215c5);
+    else if (i == 19) return bytes32(0x283bcde34eb757a709464ac3bf0aa06cdec1ffe651f784778c23b22219c0f924);
+    else if (i == 20) return bytes32(0x1024e73b3b6b2dfbfdc78f223de97ef244d11bf6ac8b3f0e19b916e826a6396b);
+    else if (i == 21) return bytes32(0x10e5fb153c85207fc05072ca7b60eb038e14b6be455b035700af880363df0a90);
+    else if (i == 22) return bytes32(0x0898fcf7f69641e94eddff1fbfb45922bda5423c62c4bee60ed789a8ea7b5884);
+    else if (i == 23) return bytes32(0x29a95f0e76957efea48f210beddd2eeeb56caae97c5a61e9bee1ba777a4bbc99);
+    else if (i == 24) return bytes32(0x03397af0f7a437f100bcbe894fb95e53a7fa9abda3b5d4c284d5ad9ed8b828a4);
+    else if (i == 25) return bytes32(0x2f851abf020d8472f175d675db973843dfb782cc47d7e33f141b3ffb73eac49e);
+    else if (i == 26) return bytes32(0x0708fe9e24d05097d9d8472ee507710758cf7aa0e945be67f3511afade2df8fb);
+    else if (i == 27) return bytes32(0x0441bd7ba674ed2122a5e89ac2416c0479187553c66308def046f524b82136df);
+    else if (i == 28) return bytes32(0x2d804521c3ae2d9f34940e5f35f446179a31ae82e3b14cdc30d3e3eccb708661);
+    else if (i == 29) return bytes32(0x248731c47fcb832e54404498dc6d75313d394a304936f3728d74d2ee85defbba);
+    else if (i == 30) return bytes32(0x07f1af650fb02196ae0d5f8a6edd34c3890735177810b7fd8bf986446d0cbd19);
+    else if (i == 31) return bytes32(0x2a0aa06067ced857902e1a6508e0b8d59d12f6225068dff75dfee13f54dfd958);
     else revert("Index out of bounds");
   }
 }

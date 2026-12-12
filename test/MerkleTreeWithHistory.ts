@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { network } from "hardhat";
-import { encodeAbiParameters, keccak256, maxUint256, toHex, zeroAddress, zeroHash, type Hex } from "viem";
+import { encodeAbiParameters, keccak256, maxUint256, stringToHex, toHex, zeroAddress, zeroHash, type Hex } from "viem";
 
 const { viem, networkHelpers } = await network.create("default");
 const fieldSize = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
@@ -22,6 +22,25 @@ function hashChildren(left: Hex, right: Hex) {
   const leftValue = BigInt(left);
   const absorbed = (hashFieldPair(leftValue, 0n) + BigInt(right)) % fieldSize;
   return word(hashFieldPair(absorbed, leftValue));
+}
+
+function mimcRoundConstants() {
+  const constants = [0n];
+  let digest = keccak256(stringToHex("mimcsponge"));
+  // MiMC-220 uses zero constants in its first and final rounds.
+  for (let round = 1; round < 219; round++) {
+    digest = keccak256(digest);
+    constants.push(BigInt(digest) % fieldSize);
+  }
+  return constants;
+}
+
+function mimcSponge(left: bigint, right: bigint, constants: readonly bigint[]) {
+  for (const constant of constants) {
+    const power = ((left + constant) % fieldSize) ** 5n;
+    [left, right] = [(right + power) % fieldSize, left];
+  }
+  return [left, (right + left ** 5n) % fieldSize] as const;
 }
 
 function rootForLeaves(leaves: Hex[], emptyNodes: readonly Hex[], height: number): Hex {
@@ -69,10 +88,18 @@ describe("MerkleTreeWithHistory", () => {
     }
   });
 
-  test("returns all precomputed empty nodes and rejects out-of-range indices", async () => {
+  test("derives all empty MiMC nodes from the Confluxia seed and rejects out-of-range indices", async () => {
     const { tree } = await networkHelpers.loadFixture(deployTree);
     const nodes = await Promise.all(Array.from({ length: 32 }, (_, i) => tree.read.zeros([BigInt(i)])));
-    assert.equal(nodes[0], word(await tree.read.ZERO_VALUE()));
+    const seed = BigInt(keccak256(stringToHex("confluxia"))) % fieldSize;
+    const constants = mimcRoundConstants();
+    assert.equal(await tree.read.ZERO_VALUE(), seed);
+    let expected = seed;
+    for (const [level, node] of nodes.entries()) {
+      assert.equal(node, word(expected), `empty node at level ${level}`);
+      const [left, right] = mimcSponge(expected, 0n, constants);
+      [expected] = mimcSponge((left + expected) % fieldSize, right, constants);
+    }
     assert.equal(new Set(nodes).size, 32);
     assert.ok(nodes.every((node) => BigInt(node) > 0n && BigInt(node) < fieldSize));
     for (const index of [32n, maxUint256]) {

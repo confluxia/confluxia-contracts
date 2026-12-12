@@ -55,3 +55,17 @@ contract ReentrantFeeTreasury {
     }
   }
 }
+
+contract RotatingFeeTreasury {
+  ConfluxiaMinerPool private pool;
+  address payable private nextTreasury;
+
+  function configure(ConfluxiaMinerPool _pool, address payable _nextTreasury) external {
+    pool = _pool;
+    nextTreasury = _nextTreasury;
+  }
+
+  receive() external payable {
+    pool.setFeeTreasury(nextTreasury);
+  }
+}

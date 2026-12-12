@@ -1,45 +1,35 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.9.0;
 
-import {IVerifier} from "./Confluxia.sol";
-import {IHasher} from "./MerkleTreeWithHistory.sol";
-import {TAOConfluxia} from "./TAOConfluxia.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-contract ConfluxiaMinerPool is TAOConfluxia {
+contract ConfluxiaMinerPool is Ownable, ReentrancyGuard {
   uint16 public constant MAX_WITHDRAWAL_FEE_BPS = 10;
   uint256 private constant BASIS_POINTS = 10_000;
 
-  address public immutable owner;
-  address payable public immutable feeTreasury;
+  address payable public feeTreasury;
   uint16 public withdrawalFeeBps;
   uint256 public accruedProtocolFees;
   mapping(address => bytes32) public minerOf;
 
   error InvalidOwner();
   error InvalidTreasury();
-  error Unauthorized();
   error FeeAboveMaximum(uint16 feeBps);
-  error CombinedFeesExceedDenomination();
+  error EmptyProtocolFee();
   error NoFeesToClaim();
   error TreasuryTransferFailed();
 
   event MinerSelected(address indexed user, bytes32 indexed previousMiner, bytes32 indexed miner);
   event WithdrawalFeeUpdated(uint16 previousFeeBps, uint16 newFeeBps);
-  event ProtocolFeeAccrued(uint256 amount);
+  event FeeTreasuryUpdated(address indexed previousTreasury, address indexed newTreasury);
+  event ProtocolFeeAccrued(address indexed source, uint256 amount);
   event ProtocolFeesClaimed(address indexed treasury, uint256 amount);
 
-  constructor(
-    IVerifier _verifier,
-    IHasher _hasher,
-    uint256 _denomination,
-    uint32 _merkleTreeHeight,
-    address _owner,
-    address payable _feeTreasury
-  ) TAOConfluxia(_verifier, _hasher, _denomination, _merkleTreeHeight) {
+  constructor(address _owner, address payable _feeTreasury) {
     if (_owner == address(0)) revert InvalidOwner();
-    if (_feeTreasury == address(0) || _feeTreasury == address(this)) revert InvalidTreasury();
-    owner = _owner;
-    feeTreasury = _feeTreasury;
+    if (_owner != owner()) transferOwnership(_owner);
+    _setFeeTreasury(_feeTreasury);
   }
 
   /// @notice Select a Bittensor hotkey by its raw 32-byte public key. Zero clears the selection.
@@ -49,39 +39,48 @@ contract ConfluxiaMinerPool is TAOConfluxia {
     emit MinerSelected(msg.sender, previousMiner, _miner);
   }
 
-  function setWithdrawalFeeBps(uint16 _feeBps) external {
-    if (msg.sender != owner) revert Unauthorized();
+  function setWithdrawalFeeBps(uint16 _feeBps) external onlyOwner {
     if (_feeBps > MAX_WITHDRAWAL_FEE_BPS) revert FeeAboveMaximum(_feeBps);
     uint16 previousFeeBps = withdrawalFeeBps;
     withdrawalFeeBps = _feeBps;
     emit WithdrawalFeeUpdated(previousFeeBps, _feeBps);
   }
 
-  /// @notice Quote the current protocol fee in wei, rounded down.
-  function protocolFee() public view returns (uint256) {
-    uint256 feeBps = withdrawalFeeBps;
-    // Split before multiplying so that large denominations cannot overflow.
-    return (denomination / BASIS_POINTS) * feeBps + (denomination % BASIS_POINTS) * feeBps / BASIS_POINTS;
+  /// @notice Set the treasury that will receive the next claim, including already-accrued fees.
+  function setFeeTreasury(address payable _feeTreasury) external onlyOwner {
+    _setFeeTreasury(_feeTreasury);
   }
 
-  /// @notice Anyone can send accrued fees to the fixed treasury.
+  /// @notice Quote the current protocol fee in wei, rounded down.
+  function protocolFee(uint256 _denomination) external view returns (uint256) {
+    uint256 feeBps = withdrawalFeeBps;
+    // Split before multiplying so that large denominations cannot overflow.
+    return (_denomination / BASIS_POINTS) * feeBps + (_denomination % BASIS_POINTS) * feeBps / BASIS_POINTS;
+  }
+
+  /// @notice Accrue the native currency sent by a pool for the treasury.
+  function accrueProtocolFee() external payable {
+    if (msg.value == 0) revert EmptyProtocolFee();
+    accruedProtocolFees += msg.value;
+    emit ProtocolFeeAccrued(msg.sender, msg.value);
+  }
+
+  /// @notice Anyone can send accrued fees to the current treasury.
   function claimProtocolFees() external nonReentrant {
     uint256 amount = accruedProtocolFees;
     if (amount == 0) revert NoFeesToClaim();
 
+    address payable treasury = feeTreasury;
     accruedProtocolFees = 0;
-    (bool success, ) = feeTreasury.call{ value: amount }("");
+    (bool success, ) = treasury.call{ value: amount }("");
     if (!success) revert TreasuryTransferFailed();
-    emit ProtocolFeesClaimed(feeTreasury, amount);
+    emit ProtocolFeesClaimed(treasury, amount);
   }
 
-  function _deductWithdrawalFee(uint256 _amountAfterRelayerFee) internal override returns (uint256) {
-    uint256 amount = protocolFee();
-    if (amount > _amountAfterRelayerFee) revert CombinedFeesExceedDenomination();
-    if (amount != 0) {
-      accruedProtocolFees += amount;
-      emit ProtocolFeeAccrued(amount);
-    }
-    return _amountAfterRelayerFee - amount;
+  function _setFeeTreasury(address payable _feeTreasury) private {
+    if (_feeTreasury == address(0) || _feeTreasury == address(this)) revert InvalidTreasury();
+    address previousTreasury = feeTreasury;
+    feeTreasury = _feeTreasury;
+    emit FeeTreasuryUpdated(previousTreasury, _feeTreasury);
   }
 }
