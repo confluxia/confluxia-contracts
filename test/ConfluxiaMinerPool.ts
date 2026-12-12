@@ -4,10 +4,12 @@ import { artifacts, network } from "hardhat";
 import {
   encodeAbiParameters,
   encodeDeployData,
+  encodeFunctionData,
   getAddress,
   getContractAddress,
   maxUint256,
   parseEther,
+  parseAbi,
   parseEventLogs,
   toHex,
   zeroAddress,
@@ -41,30 +43,22 @@ function withdrawalArgs(root: Hex, nullifier: Hex, recipient: Address, relayer: 
 }
 
 describe("ConfluxiaMinerPool", () => {
-  test("lets each EVM account select, replace, or clear its own hotkey", async () => {
-    const { minerPool, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
+  test("rejects legacy miner-link calls and omits the link event from its ABI", async () => {
+    const { minerPool, recipient } = await networkHelpers.loadFixture(deployPools);
     const userAddress = getAddress(recipient.account.address);
-    const firstMiner = word(1n);
-    const secondMiner = word(2n);
-
-    assert.equal(await minerPool.read.minerOf([userAddress]), zeroHash);
-    await viem.assertions.emitWithArgs(
-      minerPool.write.setMiner([firstMiner], { account: recipient.account }),
-      minerPool, "MinerSelected", [userAddress, zeroHash, firstMiner],
-    );
-    await minerPool.write.setMiner([firstMiner], { account: relayer.account });
-    await viem.assertions.emitWithArgs(
-      minerPool.write.setMiner([secondMiner], { account: recipient.account }),
-      minerPool, "MinerSelected", [userAddress, firstMiner, secondMiner],
-    );
-    assert.equal(await minerPool.read.minerOf([userAddress]), secondMiner);
-    assert.equal(await minerPool.read.minerOf([relayer.account.address]), firstMiner);
-
-    await viem.assertions.emitWithArgs(
-      minerPool.write.setMiner([zeroHash], { account: recipient.account }),
-      minerPool, "MinerSelected", [userAddress, secondMiner, zeroHash],
-    );
-    assert.equal(await minerPool.read.minerOf([userAddress]), zeroHash);
+    const legacyAbi = parseAbi([
+      "function setMiner(bytes32 miner)",
+      "function minerOf(address user) view returns (bytes32)",
+    ]);
+    const formerCalls = [
+      encodeFunctionData({ abi: legacyAbi, functionName: "setMiner", args: [word(1n)] }),
+      encodeFunctionData({ abi: legacyAbi, functionName: "minerOf", args: [userAddress] }),
+    ];
+    for (const data of formerCalls) {
+      await viem.assertions.revert(publicClient.call({ account: userAddress, to: minerPool.address, data }));
+    }
+    const removedNames = new Set(["setMiner", "minerOf", "MinerSelected"]);
+    assert.ok(minerPool.abi.every((entry) => !("name" in entry && removedNames.has(entry.name))));
   });
 
   test("starts at zero and lets only the owner set the shared rate from zero to ten basis points", async () => {
@@ -248,12 +242,8 @@ describe("ConfluxiaMinerPool", () => {
     const recipientAddress = recipient.account.address;
     const relayerAddress = relayer.account.address;
     const treasuryAddress = getAddress(treasury.account.address);
-    const miner = word(5n);
-    await minerPool.write.setMiner([miner], { account: recipient.account });
     for (const pool of [taoPool, largerPool]) {
-      const shared = await viem.getContractAt("ConfluxiaMinerPool", await pool.read.minerPool());
-      assert.equal(getAddress(shared.address), getAddress(minerPool.address));
-      assert.equal(await shared.read.minerOf([recipientAddress]), miner);
+      assert.equal(getAddress(await pool.read.minerPool()), getAddress(minerPool.address));
     }
 
     await taoPool.write.deposit([word(1n)], { value: denomination });

@@ -11,7 +11,6 @@ contract ConfluxiaMinerPool is Ownable, ReentrancyGuard {
   address payable public feeTreasury;
   uint16 public withdrawalFeeBps;
   uint256 public accruedProtocolFees;
-  mapping(address => bytes32) public minerOf;
 
   error InvalidOwner();
   error InvalidTreasury();
@@ -20,7 +19,6 @@ contract ConfluxiaMinerPool is Ownable, ReentrancyGuard {
   error NoFeesToClaim();
   error TreasuryTransferFailed();
 
-  event MinerSelected(address indexed user, bytes32 indexed previousMiner, bytes32 indexed miner);
   event WithdrawalFeeUpdated(uint16 previousFeeBps, uint16 newFeeBps);
   event FeeTreasuryUpdated(address indexed previousTreasury, address indexed newTreasury);
   event ProtocolFeeAccrued(address indexed source, uint256 amount);
@@ -30,13 +28,6 @@ contract ConfluxiaMinerPool is Ownable, ReentrancyGuard {
     if (_owner == address(0)) revert InvalidOwner();
     if (_owner != owner()) transferOwnership(_owner);
     _setFeeTreasury(_feeTreasury);
-  }
-
-  /// @notice Select a Bittensor hotkey by its raw 32-byte public key. Zero clears the selection.
-  function setMiner(bytes32 _miner) external {
-    bytes32 previousMiner = minerOf[msg.sender];
-    minerOf[msg.sender] = _miner;
-    emit MinerSelected(msg.sender, previousMiner, _miner);
   }
 
   function setWithdrawalFeeBps(uint16 _feeBps) external onlyOwner {

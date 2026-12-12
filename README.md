@@ -25,9 +25,9 @@ For a local JSON-RPC deployment, start `yarn node:local` in one terminal and run
 
 ## ConfluxiaMinerPool
 
-Deploy one `ConfluxiaMinerPool` per network with a fee owner and an EVM treasury. Pass that contract's address as the last constructor argument to each `TAOConfluxia` denomination pool. Each denomination pool holds its own deposits and Merkle history. All connected pools use the same fee rate and miner registry.
+Deploy one `ConfluxiaMinerPool` per network with a fee owner and an EVM treasury. Pass that contract's address as the last constructor argument to each `TAOConfluxia` denomination pool. Each denomination pool holds its own deposits and Merkle history. The connected pools share the fee rate and treasury.
 
-Each EVM user can call `setMiner(bytes32)` on `ConfluxiaMinerPool` to select a Bittensor miner for their wallet. Use `btcli evm pubkey <SS58>` to convert the miner's hotkey to its raw public key. Passing zero clears the selection. [Bittensor public key format](https://www.bittensor.com/docs/guides/evm/read-chain-state)
+Wallet-to-miner selections belong in access-controlled application storage off-chain. Use aggregate statistics when miners need reporting without users' wallet addresses. Links published by earlier deployments remain visible in chain history.
 
 The fee starts at zero. The owner can call `setWithdrawalFeeBps` with `0` through `10` basis points (0% through 0.1%) and `setFeeTreasury(address)` to update the treasury. OpenZeppelin's `transferOwnership` hands off both controls. `renounceOwnership` permanently freezes the current rate and treasury.
 
