@@ -1,8 +1,6 @@
 # Confluxia contracts
 
-The Confluxia contracts in `contracts/confluxia/` are based on Tornado Cash Core commit `1ef6a263ac6a0e476d063fcb269a9df65a1bd56a`. [Upstream Solidity sources](https://github.com/tornadocash/tornado-core/tree/1ef6a263ac6a0e476d063fcb269a9df65a1bd56a/contracts) · [Upstream license](contracts/confluxia/LICENSE)
-
-The build pins Solidity `0.9.0` and targets the Paris EVM to avoid newer opcodes on Bittensor. A Yarn patch makes the pinned OpenZeppelin `Ownable`, `Context`, and `ReentrancyGuard` compatible with Solidity 0.9. [Solidity release](https://www.soliditylang.org/blog/2026/12/08/solidity-0.9.0-release-announcement/) · [Bittensor opcode compatibility](https://guides.learnbittensor.org/evm-tutorials/troubleshooting)
+The build pins Solidity `0.9.0` and targets the Paris EVM to avoid newer opcodes on Bittensor. A Yarn patch makes the pinned OpenZeppelin `Ownable`, `Context`, and `ReentrancyGuard` compatible with Solidity 0.9.
 
 Use Node.js 26 LTS. The repository includes Yarn 4.19.0, and `.yarnrc.yml` directs an existing Yarn launcher to that release. If your shell has no `yarn` command, you can run the same commands with `node .yarn/releases/yarn-4.19.0.cjs` in place of `yarn`.
 
@@ -13,13 +11,13 @@ yarn typecheck
 yarn test
 ```
 
-`yarn test` runs the TypeScript suite on an in-memory Hardhat network. It covers Merkle tree capacity and root expiry, native pool payments and rollback, and Groth16 verification against a public proof and malformed inputs. Pool tests use a mock hasher and verifier. Verifier tests use the deployed Groth16 contract. Run `yarn coverage` to generate the Solidity coverage report.
+`yarn test` runs the TypeScript suite on an in-memory Hardhat network. It covers Merkle tree capacity and root expiry, native pool payments and rollback, and Groth16 verification against a Confluxia v1 proof, a legacy proof, and malformed inputs. Pool tests use a mock hasher and verifier. Verifier tests use the deployed Groth16 contract. Run `yarn coverage` to generate the Solidity coverage report.
 
 ## Deploy the verifier
 
-Run `yarn deploy:simulate` to deploy the Confluxia Groth16 verifier to an in-memory Hardhat network. The `TAOConfluxia` constructor takes the verifier address, a compatible MiMC hasher address, its denomination in EVM wei (1 TAO = 10¹⁸ wei), the tree height used by the proof circuit, and the shared `ConfluxiaMinerPool` address. [Bittensor EVM units](https://www.bittensor.com/docs/guides/evm)
+Run `yarn deploy:simulate` to deploy the Confluxia v1 Groth16 verifier to an in-memory Hardhat network. To generate proofs for this verifier, use the v1 proving key and a 20-level tree. The [ceremony record](ceremony/v1/README.md) documents the artifacts and how to verify the key. The `TAOConfluxia` constructor takes the verifier address, a compatible MiMC hasher address, its denomination in EVM wei (1 TAO = 10¹⁸ wei), the tree height used by the proof circuit, and the shared `ConfluxiaMinerPool` address.
 
-New pools use `uint256(keccak256("confluxia")) % FIELD_SIZE` as their empty-leaf value. Off-chain proof builders should read `ZERO_VALUE()` from the target pool and derive the higher empty nodes with the same MiMC hash used by the contract. [Merkle proof circuit](https://github.com/tornadocash/tornado-core/blob/1ef6a263ac6a0e476d063fcb269a9df65a1bd56a/circuits/merkleTree.circom)
+New pools use `uint256(keccak256("confluxia")) % FIELD_SIZE` as their empty-leaf value. Off-chain proof builders should read `ZERO_VALUE()` from the target pool and derive the higher empty nodes with the same MiMC hash used by the contract.
 
 For a local JSON-RPC deployment, start `yarn node:local` in one terminal and run `yarn deploy:local` from another. Inspect the deployment with `yarn hardhat ignition status chain-31337`. Restarting the local node starts a fresh chain. If you deploy after a restart, use a new deployment ID, for example `yarn deploy:local --deployment-id local-verifier-2`.
 
@@ -40,7 +38,7 @@ The fee starts at zero. The owner can call `setWithdrawalFeeBps` with `0` throug
 | `bittensorMainnet` | 964 | `https://lite.chain.opentensor.ai` |
 | `bittensorTestnet` | 945 | `https://test.chain.opentensor.ai` |
 
-Set the key for a funded Bittensor EVM account on the network you will use. These commands deploy the verifier. [Bittensor EVM networks](https://www.bittensor.com/docs/guides/evm)
+Set the key for a funded Bittensor EVM account on the network you will use. These commands deploy the verifier.
 
 ```sh
 # Testnet
@@ -52,7 +50,7 @@ yarn hardhat keystore set BITTENSOR_MAINNET_PRIVATE_KEY
 yarn deploy:bittensor:mainnet
 ```
 
-The verifier uses Bittensor's BN254 addition precompile at `0x09` on both Bittensor chains. It uses the standard Ethereum address `0x06` on other chains. [Bittensor precompile addresses](https://guides.learnbittensor.org/evm-tutorials/examples)
+The verifier uses Bittensor's BN254 addition precompile at `0x09` on both Bittensor chains. It uses the standard Ethereum address `0x06` on other chains.
 
 ## Deploy to Sepolia
 

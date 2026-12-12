@@ -3,6 +3,7 @@
 !/.yarn/patches/
 !/.yarn/releases/
 /artifacts/
+/ceremony/*/artifacts/
 /cache/
 /coverage/
 /coverage.json

@@ -11,9 +11,29 @@ const scalarField = 218882428718392752222464057452572750885483644004160343436982
 type ProofWords = [bigint, bigint, bigint, bigint, bigint, bigint, bigint, bigint];
 type PublicInputs = [bigint, bigint, bigint, bigint, bigint, bigint];
 
-// Public proof and inputs from Ethereum transaction
-// https://etherscan.io/tx/0x6e311f84655af72614966705584569b52d6e314f2d61b965db91db41fd01b1e1
+// Confluxia v1 proof for a 20-level tree seeded with the pool's ZERO_VALUE.
+// The note uses the public test witness nullifier=1, secret=2 at leaf index 0.
 const proofWords: ProofWords = [
+  0x0c6c2784452d63055fbfa1170e5f315347f83e3ff18debc0b74737a21bd87412n,
+  0x0520ea9b7db9b34de36410bd521e46df5c6d0eaf784e9ecc473f4323f188b5d3n,
+  0x130f20613c675235bd6ba99384974a6c324418a3fcc25e57aa0a528adc521f17n,
+  0x1f8612d1e3c8155bc53cc0c79ece97ab4423633f46711027be87099a2e387b82n,
+  0x1f0bbe8936ea5d3655f0bc43f227b3a9a8f115916e7d6918205689cfa8d5dd70n,
+  0x07d2fd5e42a47a670a8912d626eebf066aae320e537f69339cba25bcd107ca99n,
+  0x0e92a1a3de9d006c1c993139121f7720407b1f142b0bc6d9e7d465c2e27033cdn,
+  0x0480540cc1632a12cdd62f98f81e0265c3fbad6e2afba8bdbb7838112542d011n,
+];
+const publicInputs: PublicInputs = [
+  11473353956606324411313882533915818929789291725179009753548999087219810411692n,
+  15188759486016725868344403663296721188374024430739473840722227864599086804552n,
+  0x70997970c51812dc3a010c7d01b50e0d17dc79c8n,
+  0x3c44cdddb6a900fa2b585dd299e03d12fa4293bcn,
+  1_000_000_000n,
+  0n,
+];
+
+// Proof and public inputs from the previous verification key.
+const legacyProofWords: ProofWords = [
   0x1885152d2b546443decf70c81da6b2131df5576b4070348a1587551ddad4ec9fn,
   0x1ce651e5686bee824dfb6c4dc558da63a4573ac7683afe20340ab1d19a159441n,
   0x2d12ae87b1f403c1b9017f01ea330124977d3416ae865803fab7e75812bb54e4n,
@@ -23,7 +43,7 @@ const proofWords: ProofWords = [
   0x2f617d7e59dae5914ab864af054bd57f83295a1740e5f47a9a66be170a4a977dn,
   0x10216abbb17c8f7b50ca7e535bef3792c15b3fdef12175eb55c24f3f210f0119n,
 ];
-const publicInputs: PublicInputs = [
+const legacyPublicInputs: PublicInputs = [
   0x08d0e6fc54c9b698c3a057d7cf27a72d1d64ed5c767fb6c390602f48a995079an,
   0x0c2f882c8132683bffea92c8cf094cd11702f6915898d847132a8c8825980081n,
   0x7b6079e2c7235f8a55370348af121d73b4cc959bn,
@@ -45,9 +65,14 @@ async function deployVerifier() {
 }
 
 describe("Confluxia verifier", () => {
-  test("accepts a historical valid Groth16 proof and its exact public inputs", async () => {
+  test("accepts a Confluxia v1 Groth16 proof and its exact public inputs", async () => {
     const { verifier } = await networkHelpers.loadFixture(deployVerifier);
     assert.equal(await verifier.read.verifyProof([validProof, publicInputs]), true);
+  });
+
+  test("rejects a proof generated with the previous proving key", async () => {
+    const { verifier } = await networkHelpers.loadFixture(deployVerifier);
+    assert.equal(await verifier.read.verifyProof([encodeProof(legacyProofWords), legacyPublicInputs]), false);
   });
 
   test("rejects a valid proof when any of its six public inputs is modified", async () => {
