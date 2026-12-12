@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.9.0;
+
+import {IHasher} from "../../contracts/confluxia/MerkleTreeWithHistory.sol";
+import {Confluxia, IVerifier} from "../../contracts/confluxia/Confluxia.sol";
+import {ConfluxiaMinerPool} from "../../contracts/confluxia/ConfluxiaMinerPool.sol";
+
+contract MockFieldHasher is IHasher {
+  uint256 private constant FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
+
+  // A deterministic test hash for exercising tree updates without a MiMC deployment.
+  function MiMCSponge(uint256 left, uint256 right) external pure returns (uint256, uint256) {
+    return (uint256(keccak256(abi.encode(left, right))) % FIELD, left);
+  }
+}
+
+contract MockInputVerifier is IVerifier {
+  // Test proofs encode the exact public inputs so that pool tests can check input binding.
+  function verifyProof(bytes memory proof, uint256[6] memory inputs) external pure returns (bool) {
+    return keccak256(proof) == keccak256(abi.encode(inputs));
+  }
+}
+
+contract ReentrantPoolRecipient {
+  Confluxia private immutable pool;
+  bytes32 private immutable commitment;
+  string public reentryError;
+
+  constructor(Confluxia _pool, bytes32 _commitment) {
+    pool = _pool;
+    commitment = _commitment;
+  }
+
+  receive() external payable {
+    try pool.deposit{value: msg.value}(commitment) {} catch Error(string memory reason) {
+      reentryError = reason;
+    }
+  }
+}
+
+contract ReentrantFeeTreasury {
+  ConfluxiaMinerPool private pool;
+  bool public rejectPayment = true;
+  string public reentryError;
+
+  function acceptPaymentsFrom(ConfluxiaMinerPool _pool) external {
+    pool = _pool;
+    rejectPayment = false;
+  }
+
+  receive() external payable {
+    require(!rejectPayment, "Treasury rejected payment");
+    try pool.claimProtocolFees() {} catch Error(string memory reason) {
+      reentryError = reason;
+    }
+  }
+}

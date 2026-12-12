@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { network } from "hardhat";
+import { encodeAbiParameters, getAddress, parseEther, toHex, zeroHash, type Address, type Hex } from "viem";
+
+const { viem, networkHelpers } = await network.create("default");
+const publicClient = await viem.getPublicClient();
+const denomination = parseEther("1");
+const word = (value: bigint) => toHex(value, { size: 32 });
+const firstCommitment = word(1n);
+const firstNullifier = word(101n);
+const secondNullifier = word(102n);
+
+async function deployPool() {
+  const hasher = await viem.deployContract("MockFieldHasher");
+  const verifier = await viem.deployContract("MockInputVerifier");
+  const pool = await viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, denomination, 6]);
+  const [, recipientWallet, relayerWallet] = await viem.getWalletClients();
+  return {
+    hasher,
+    verifier,
+    pool,
+    recipient: getAddress(recipientWallet.account.address),
+    relayer: getAddress(relayerWallet.account.address),
+  };
+}
+
+async function fundPool() {
+  const setup = await deployPool();
+  await setup.pool.write.deposit([firstCommitment], { value: denomination });
+  const root = await setup.pool.read.getLastRoot();
+  return { ...setup, root };
+}
+
+function withdrawalArgs(root: Hex, nullifier: Hex, recipient: Address, relayer: Address, fee = 0n, refund = 0n) {
+  const proof = encodeAbiParameters([{ type: "uint256[6]" }], [[
+    BigInt(root), BigInt(nullifier), BigInt(recipient), BigInt(relayer), fee, refund,
+  ]]);
+  return [proof, root, nullifier, recipient, relayer, fee, refund] as const;
+}
+
+describe("TAOConfluxia deposits", () => {
+  test("stores the pool settings and rejects a zero denomination", async () => {
+    const { pool, verifier, hasher } = await networkHelpers.loadFixture(deployPool);
+    assert.equal(await pool.read.denomination(), denomination);
+    assert.equal(getAddress(await pool.read.verifier()), getAddress(verifier.address));
+    assert.equal(getAddress(await pool.read.hasher()), getAddress(hasher.address));
+    await assert.rejects(
+      viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, 0n, 6]),
+      /denomination should be greater than 0/,
+    );
+  });
+
+  test("records deposits, exact balance changes, and zero-based event indices", async () => {
+    const { pool } = await networkHelpers.loadFixture(deployPool);
+    const emptyRoot = await pool.read.getLastRoot();
+    for (const [index, commitment] of [firstCommitment, word(2n)].entries()) {
+      const hash = await pool.write.deposit([commitment], { value: denomination });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      const block = await publicClient.getBlock({ blockHash: receipt.blockHash });
+      assert.equal(receipt.status, "success");
+      await viem.assertions.emitWithArgs(hash, pool, "Deposit", [commitment, index, block.timestamp]);
+      await viem.assertions.balancesHaveChanged(hash, [{ address: pool.address, amount: denomination }]);
+      assert.equal(await pool.read.commitments([commitment]), true);
+      assert.equal(await pool.read.nextIndex(), index + 1);
+    }
+    assert.notEqual(await pool.read.getLastRoot(), emptyRoot);
+    assert.equal(await publicClient.getBalance({ address: pool.address }), 2n * denomination);
+  });
+
+  test("rolls back underpayment, overpayment, and zero-value deposits", async () => {
+    const { pool } = await networkHelpers.loadFixture(deployPool);
+    const emptyRoot = await pool.read.getLastRoot();
+    for (const value of [0n, denomination - 1n, denomination + 1n]) {
+      await viem.assertions.revertWith(
+        pool.write.deposit([firstCommitment], { value, gas: 1_000_000n }),
+        "Deposit must equal the pool denomination",
+      );
+      assert.equal(await pool.read.commitments([firstCommitment]), false);
+      assert.equal(await pool.read.nextIndex(), 0);
+      assert.equal(await pool.read.getLastRoot(), emptyRoot);
+      assert.equal(await publicClient.getBalance({ address: pool.address }), 0n);
+    }
+    await pool.write.deposit([firstCommitment], { value: denomination });
+    assert.equal(await pool.read.commitments([firstCommitment]), true);
+  });
+
+  test("rejects duplicate commitments, including a second zero commitment", async () => {
+    const { pool } = await networkHelpers.loadFixture(deployPool);
+    for (const commitment of [firstCommitment, zeroHash]) {
+      await pool.write.deposit([commitment], { value: denomination });
+      const root = await pool.read.getLastRoot();
+      await viem.assertions.revertWith(
+        pool.write.deposit([commitment], { value: denomination }), "The commitment has been submitted",
+      );
+      assert.equal(await pool.read.getLastRoot(), root);
+    }
+    assert.equal(await pool.read.nextIndex(), 2);
+    assert.equal(await publicClient.getBalance({ address: pool.address }), 2n * denomination);
+  });
+
+  test("rejects an out-of-field commitment and refuses a deposit into a full tree", async () => {
+    const { pool, hasher, verifier } = await networkHelpers.loadFixture(deployPool);
+    const invalid = word(await pool.read.FIELD_SIZE());
+    await viem.assertions.revertWith(
+      pool.write.deposit([invalid], { value: denomination }), "_left should be inside the field",
+    );
+    assert.equal(await pool.read.commitments([invalid]), false);
+
+    const smallPool = await viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, denomination, 1]);
+    await smallPool.write.deposit([firstCommitment], { value: denomination });
+    await smallPool.write.deposit([word(2n)], { value: denomination });
+    const fullRoot = await smallPool.read.getLastRoot();
+    await viem.assertions.revertWith(
+      smallPool.write.deposit([word(3n)], { value: denomination }), "Merkle tree is full. No more leaves can be added",
+    );
+    assert.equal(await smallPool.read.commitments([word(3n)]), false);
+    assert.equal(await smallPool.read.getLastRoot(), fullRoot);
+    assert.equal(await publicClient.getBalance({ address: smallPool.address }), 2n * denomination);
+  });
+});
+
+describe("TAOConfluxia withdrawals", () => {
+  for (const fee of [0n, 1n, denomination]) {
+    test(`pays the recipient and relayer correctly with a fee of ${fee} wei`, async () => {
+      const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
+      assert.equal(await pool.read.isSpent([firstNullifier]), false);
+      const hash = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer, fee));
+      await viem.assertions.emitWithArgs(hash, pool, "Withdrawal", [recipient, firstNullifier, relayer, fee]);
+      await viem.assertions.balancesHaveChanged(hash, [
+        { address: pool.address, amount: -denomination },
+        { address: recipient, amount: denomination - fee },
+        { address: relayer, amount: fee },
+      ]);
+      assert.equal(await pool.read.isSpent([firstNullifier]), true);
+      assert.equal(await pool.read.nullifierHashes([firstNullifier]), true);
+    });
+  }
+
+  test("allows a retained older root and tracks spent nullifiers across repeated and empty queries", async () => {
+    const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
+    await pool.write.deposit([word(2n)], { value: denomination });
+    assert.notEqual(await pool.read.getLastRoot(), root);
+    assert.deepEqual(await pool.read.isSpentArray([[]]), []);
+    const args = withdrawalArgs(root, firstNullifier, recipient, relayer);
+    await pool.write.withdraw(args);
+
+    await viem.assertions.revertWith(pool.write.withdraw(args), "The note has been already spent");
+    assert.deepEqual(
+      await pool.read.isSpentArray([[firstNullifier, secondNullifier, firstNullifier, zeroHash]]),
+      [true, false, true, false],
+    );
+    assert.equal(await publicClient.getBalance({ address: pool.address }), denomination);
+  });
+
+  test("rejects fees above the denomination, zero and unknown roots, and proofs bound to different inputs", async () => {
+    const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
+    await viem.assertions.revertWith(
+      pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer, denomination + 1n)),
+      "Fee exceeds transfer value",
+    );
+    for (const invalidRoot of [zeroHash, word(303n)]) {
+      assert.equal(await pool.read.isKnownRoot([invalidRoot]), false);
+      await viem.assertions.revertWith(
+        pool.write.withdraw(withdrawalArgs(invalidRoot, firstNullifier, recipient, relayer)),
+        "Cannot find your merkle root",
+      );
+    }
+
+    const [proof] = withdrawalArgs(root, firstNullifier, recipient, relayer);
+    await viem.assertions.revertWith(
+      pool.write.withdraw([proof, root, firstNullifier, relayer, recipient, 0n, 0n]), "Invalid withdraw proof",
+    );
+    assert.equal(await pool.read.isSpent([firstNullifier]), false);
+    assert.equal(await publicClient.getBalance({ address: pool.address }), denomination);
+  });
+
+  test("rejects an expired root after the root history wraps", async () => {
+    const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
+    const historySize = await pool.read.ROOT_HISTORY_SIZE();
+    for (let i = 2; i <= historySize + 1; i++) {
+      await pool.write.deposit([word(BigInt(i))], { value: denomination });
+    }
+    assert.equal(await pool.read.isKnownRoot([root]), false);
+    await viem.assertions.revertWith(
+      pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer)), "Cannot find your merkle root",
+    );
+    assert.equal(await pool.read.isSpent([firstNullifier]), false);
+  });
+
+  test("preserves funds and the nullifier when the real verifier rejects or reverts", async () => {
+    const { hasher, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
+    const verifier = await viem.deployContract("Verifier");
+    const pool = await viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, denomination, 6]);
+    await pool.write.deposit([firstCommitment], { value: denomination });
+    const root = await pool.read.getLastRoot();
+    const [, ...inputs] = withdrawalArgs(root, firstNullifier, recipient, relayer);
+    const zeroProof = encodeAbiParameters([{ type: "uint256[8]" }], [[0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]]);
+
+    await viem.assertions.revertWith(pool.write.withdraw([zeroProof, ...inputs]), "Invalid withdraw proof");
+    await viem.assertions.revert(pool.write.withdraw(["0x", ...inputs]));
+    assert.equal(await pool.read.isSpent([firstNullifier]), false);
+    assert.equal(await publicClient.getBalance({ address: pool.address }), denomination);
+  });
+
+  test("rejects attached value and a nonzero refund without spending the nullifier", async () => {
+    const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
+    await viem.assertions.revertWith(
+      pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer), { value: 1n }),
+      "Native withdrawals must not send value",
+    );
+    await viem.assertions.revertWith(
+      pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer, 0n, 1n)),
+      "Native withdrawals do not support refunds",
+    );
+    assert.equal(await pool.read.isSpent([firstNullifier]), false);
+    assert.equal(await publicClient.getBalance({ address: pool.address }), denomination);
+  });
+
+  test("rolls back if the recipient rejects a transfer or if the pool has no funds", async () => {
+    const funded = await networkHelpers.loadFixture(fundPool);
+    const rejectingRecipient = await viem.deployContract("BadRecipient");
+    for (const fee of [0n, denomination]) {
+      const args = withdrawalArgs(funded.root, firstNullifier, rejectingRecipient.address, funded.relayer, fee);
+      await viem.assertions.revertWith(funded.pool.write.withdraw(args), "payment to _recipient did not go thru");
+    }
+    assert.equal(await funded.pool.read.isSpent([firstNullifier]), false);
+    assert.equal(await publicClient.getBalance({ address: funded.pool.address }), denomination);
+
+    const { pool, recipient, relayer } = await deployPool();
+    const emptyRoot = await pool.read.getLastRoot();
+    await viem.assertions.revertWith(
+      pool.write.withdraw(withdrawalArgs(emptyRoot, firstNullifier, recipient, relayer)),
+      "payment to _recipient did not go thru",
+    );
+    assert.equal(await pool.read.isSpent([firstNullifier]), false);
+  });
+
+  test("rolls back the recipient payment when the relayer rejects its fee and permits a retry", async () => {
+    const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
+    const rejectingRelayer = await viem.deployContract("BadRecipient");
+    const recipientBalance = await publicClient.getBalance({ address: recipient });
+    const rejected = withdrawalArgs(root, firstNullifier, recipient, rejectingRelayer.address, 1n);
+    await viem.assertions.revertWith(
+      pool.write.withdraw(rejected, { gas: 1_000_000n }),
+      "payment to _relayer did not go thru",
+    );
+    assert.equal(await publicClient.getBalance({ address: recipient }), recipientBalance);
+    assert.equal(await publicClient.getBalance({ address: pool.address }), denomination);
+    assert.equal(await pool.read.isSpent([firstNullifier]), false);
+
+    const retry = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer, 1n));
+    await viem.assertions.balancesHaveChanged(retry, [{ address: recipient, amount: denomination - 1n }]);
+    assert.equal(await pool.read.isSpent([firstNullifier]), true);
+  });
+
+  test("blocks a nested deposit from a withdrawal callback while completing the original withdrawal", async () => {
+    const { pool, root, relayer } = await networkHelpers.loadFixture(fundPool);
+    const nestedCommitment = word(2n);
+    const callback = await viem.deployContract("ReentrantPoolRecipient", [pool.address, nestedCommitment]);
+    const hash = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, callback.address, relayer));
+    await viem.assertions.balancesHaveChanged(hash, [{ address: callback.address, amount: denomination }]);
+    assert.equal(await callback.read.reentryError(), "ReentrancyGuard: reentrant call");
+    assert.equal(await pool.read.isSpent([firstNullifier]), true);
+    assert.equal(await pool.read.commitments([nestedCommitment]), false);
+    assert.equal(await pool.read.nextIndex(), 1);
+    assert.equal(await pool.read.getLastRoot(), root);
+  });
+});

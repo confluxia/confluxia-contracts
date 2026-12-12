@@ -1,0 +1,41 @@
+{
+  "name": "confluxia-contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "yarn@4.19.0",
+  "engines": {
+    "node": "^22.13.0 || ^24.0.0 || ^26.0.0"
+  },
+  "scripts": {
+    "build": "hardhat build",
+    "typecheck": "tsc --noEmit",
+    "test": "hardhat test",
+    "coverage": "hardhat test --coverage",
+    "node:local": "hardhat node --hostname 127.0.0.1",
+    "deploy:simulate": "hardhat ignition deploy ignition/modules/ConfluxiaVerifier.ts",
+    "deploy:local": "hardhat ignition deploy ignition/modules/ConfluxiaVerifier.ts --network localhost",
+    "deploy:bittensor:mainnet": "hardhat ignition deploy ignition/modules/ConfluxiaVerifier.ts --network bittensorMainnet",
+    "deploy:bittensor:testnet": "hardhat ignition deploy ignition/modules/ConfluxiaVerifier.ts --network bittensorTestnet",
+    "deploy:sepolia": "hardhat ignition deploy ignition/modules/ConfluxiaVerifier.ts --network sepolia"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "patch:@openzeppelin/contracts@npm%3A3.4.1#~/.yarn/patches/@openzeppelin-contracts-npm-3.4.1-994ce92f8a.patch"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-ignition": "^3.1.2",
+    "@nomicfoundation/hardhat-ignition-viem": "^3.0.7",
+    "@nomicfoundation/hardhat-keystore": "^3.0.0",
+    "@nomicfoundation/hardhat-network-helpers": "^3.0.0",
+    "@nomicfoundation/hardhat-node-test-runner": "^3.0.0",
+    "@nomicfoundation/hardhat-toolbox-viem": "^5.0.7",
+    "@nomicfoundation/hardhat-verify": "^3.0.0",
+    "@nomicfoundation/hardhat-viem": "^3.0.4",
+    "@nomicfoundation/hardhat-viem-assertions": "^3.0.5",
+    "@nomicfoundation/ignition-core": "^3.0.7",
+    "@types/node": "^24.0.0",
+    "hardhat": "^3.25.0",
+    "typescript": "~5.9.3",
+    "viem": "^2.47.6"
+  }
+}

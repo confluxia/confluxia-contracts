@@ -1,0 +1,12 @@
+/node_modules/
+/.yarn/*
+!/.yarn/patches/
+!/.yarn/releases/
+/artifacts/
+/cache/
+/coverage/
+/coverage.json
+/ignition/deployments/chain-31337/
+/ignition/deployments/local-*/
+/.env
+/.env.*
