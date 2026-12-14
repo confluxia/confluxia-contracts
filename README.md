@@ -31,6 +31,17 @@ The fee starts at zero. The owner can call `setWithdrawalFeeBps` with `0` throug
 
 `protocolFee(denomination)` quotes the fee in wei at the current rate. On Bittensor mainnet and testnet, the quote rounds down to whole rao (1 rao = 10⁹ EVM wei). The shared contract accepts fee contributions in whole rao on those networks. Each successful withdrawal pays the denomination minus the relayer and protocol fees to the recipient and forwards the protocol fee to the shared contract. Anyone can call `claimProtocolFees()` to send all accrued fees to the treasury configured at the start of the claim, including fees accrued before a treasury change.
 
+### Update the withdrawal fee
+
+Set the corresponding `BITTENSOR_TESTNET_PRIVATE_KEY` or `BITTENSOR_MAINNET_PRIVATE_KEY` in the contracts project's `.env` to the shared miner pool owner's key. Pass the fee as an integer from `0` to `10` basis points. For example, `5` charges `0.05%` and `0` disables the fee.
+
+```sh
+yarn fees:bittensor:testnet 5
+yarn fees:bittensor:mainnet 5
+```
+
+Run the command for the network you want to update. The script reads the shared miner pool address from that chain's Ignition deployment. Set `CONFLUXIA_TESTNET_MINER_POOL_ADDRESS` or `CONFLUXIA_MAINNET_MINER_POOL_ADDRESS` in `.env` to target a specific miner pool. The update applies to all denomination pools that share that contract. Rerunning with the current fee skips the transaction.
+
 ## Deploy to Bittensor EVM
 
 | Hardhat network | Chain ID | RPC URL |

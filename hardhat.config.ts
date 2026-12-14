@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { loadEnvFile } from "node:process";
 import hardhatToolboxViem from "@nomicfoundation/hardhat-toolbox-viem";
-import { configVariable, defineConfig } from "hardhat/config";
+import { configVariable, defineConfig, task } from "hardhat/config";
 
 const envFile = new URL("./.env", import.meta.url);
 if (existsSync(envFile)) {
@@ -10,6 +10,12 @@ if (existsSync(envFile)) {
 
 export default defineConfig({
   plugins: [hardhatToolboxViem],
+  tasks: [
+    task("update-withdrawal-fee", "Set the shared miner pool withdrawal fee")
+      .addPositionalArgument({ name: "feeBps", description: "Withdrawal fee from 0 to 10 basis points" })
+      .setAction(() => import("./scripts/update-withdrawal-fee.js"))
+      .build(),
+  ],
   solidity: {
     version: "0.8.24",
     settings: {

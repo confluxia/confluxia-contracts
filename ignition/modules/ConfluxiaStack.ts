@@ -34,14 +34,18 @@ export function buildConfluxiaStack(moduleId: string) {
     const hasher = m.contract("MiMCSponge", hasherArtifact);
     const minerPool = m.contract("ConfluxiaMinerPool", [m.getAccount(0), treasury]);
 
-    const pools = Object.fromEntries(poolDenominationsTao.map((amount) => {
+    const poolEntries = poolDenominationsTao.map((amount) => {
       const denomination = parseEther(amount);
       // Earlier pools use an immutable address for the previous verifier.
       const pool = m.contract("TAOConfluxia", [verifier, hasher, denomination, 20, minerPool], {
         id: `TAOConfluxiaV2_${amount.replace(".", "_")}`,
       });
-      return [amount, pool];
-    }));
+      return [amount, pool] as const;
+    });
+    const pools = Object.fromEntries(poolEntries) as Record<
+      (typeof poolDenominationsTao)[number],
+      (typeof poolEntries)[number][1]
+    >;
 
     return { verifier, hasher, minerPool, ...pools };
   });
