@@ -28,7 +28,7 @@ if (await client.getChainId() !== chainId) {
 }
 
 const deploymentModule = buildConfluxiaStack(moduleId);
-const { verifier, hasher, minerPool, ...pools } = await ignition.deploy(deploymentModule, {
+const { verifier, hasher, feeManager, ...pools } = await ignition.deploy(deploymentModule, {
   config: { blockPollingInterval: 12_000 },
   parameters: { [moduleId]: { treasury } },
   displayUi: true,
@@ -46,6 +46,9 @@ const poolAddresses = await Promise.all(poolDenominationsTao.map(async (denomina
   if (await denominationPool.read.denomination() !== parseEther(denominationTao)) {
     throw new Error(`Unexpected denomination at pool ${denominationPool.address}`);
   }
+  if (getAddress(await denominationPool.read.feeManager()) !== getAddress(feeManager.address)) {
+    throw new Error(`Unexpected fee manager at pool ${denominationPool.address}`);
+  }
   return { denominationTao, address: denominationPool.address };
 }));
 
@@ -54,6 +57,6 @@ console.log({
   chainId,
   verifier: verifier.address,
   hasher: hasher.address,
-  minerPool: minerPool.address,
+  feeManager: feeManager.address,
   pools: poolAddresses,
 });

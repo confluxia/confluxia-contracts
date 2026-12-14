@@ -11,8 +11,8 @@ if (existsSync(envFile)) {
 export default defineConfig({
   plugins: [hardhatToolboxViem],
   tasks: [
-    task("update-withdrawal-fee", "Set the shared miner pool withdrawal fee")
-      .addPositionalArgument({ name: "feeBps", description: "Withdrawal fee from 0 to 10 basis points" })
+    task("update-withdrawal-fee", "Manage the shared withdrawal fee schedule")
+      .addPositionalArgument({ name: "operation", description: "Fee rate (0 to 10 bps), status, execute, or cancel" })
       .setAction(() => import("./scripts/update-withdrawal-fee.js"))
       .build(),
   ],

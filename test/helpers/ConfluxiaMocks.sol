@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import {IHasher} from "../../contracts/confluxia/MerkleTreeWithHistory.sol";
 import {Confluxia, IVerifier} from "../../contracts/confluxia/Confluxia.sol";
-import {ConfluxiaMinerPool} from "../../contracts/confluxia/ConfluxiaMinerPool.sol";
+import {ConfluxiaFeeManager} from "../../contracts/confluxia/ConfluxiaFeeManager.sol";
 import {TAOConfluxia} from "../../contracts/confluxia/TAOConfluxia.sol";
 
 contract MockFieldHasher is IHasher {
@@ -23,8 +23,8 @@ contract MockInputVerifier is IVerifier {
 }
 
 contract FullTAOConfluxiaMock is TAOConfluxia {
-  constructor(IVerifier verifier_, IHasher hasher_, uint256 denomination_, ConfluxiaMinerPool minerPool_)
-    TAOConfluxia(verifier_, hasher_, denomination_, 20, minerPool_)
+  constructor(IVerifier verifier_, IHasher hasher_, uint256 denomination_, ConfluxiaFeeManager feeManager_)
+    TAOConfluxia(verifier_, hasher_, denomination_, 20, feeManager_)
   {
     nextIndex = uint32(1) << levels;
   }
@@ -48,11 +48,11 @@ contract ReentrantPoolRecipient {
 }
 
 contract ReentrantFeeTreasury {
-  ConfluxiaMinerPool private pool;
+  ConfluxiaFeeManager private pool;
   bool public rejectPayment = true;
   string public reentryError;
 
-  function acceptPaymentsFrom(ConfluxiaMinerPool _pool) external {
+  function acceptPaymentsFrom(ConfluxiaFeeManager _pool) external {
     pool = _pool;
     rejectPayment = false;
   }
@@ -66,10 +66,10 @@ contract ReentrantFeeTreasury {
 }
 
 contract RotatingFeeTreasury {
-  ConfluxiaMinerPool private pool;
+  ConfluxiaFeeManager private pool;
   address payable private nextTreasury;
 
-  function configure(ConfluxiaMinerPool _pool, address payable _nextTreasury) external {
+  function configure(ConfluxiaFeeManager _pool, address payable _nextTreasury) external {
     pool = _pool;
     nextTreasury = _nextTreasury;
   }

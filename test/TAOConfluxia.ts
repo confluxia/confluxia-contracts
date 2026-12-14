@@ -16,14 +16,14 @@ async function deployPool() {
   const hasher = await viem.deployContract("MockFieldHasher");
   const verifier = await viem.deployContract("MockInputVerifier");
   const [deployer, recipientWallet, relayerWallet] = await viem.getWalletClients();
-  const minerPool = await viem.deployContract("ConfluxiaMinerPool", [deployer.account.address, relayerWallet.account.address]);
+  const feeManager = await viem.deployContract("ConfluxiaFeeManager", [deployer.account.address, relayerWallet.account.address]);
   const pool = await viem.deployContract("TAOConfluxia", [
-    verifier.address, hasher.address, denomination, treeHeight, minerPool.address,
+    verifier.address, hasher.address, denomination, treeHeight, feeManager.address,
   ]);
   return {
     hasher,
     verifier,
-    minerPool,
+    feeManager,
     pool,
     recipient: getAddress(recipientWallet.account.address),
     relayer: getAddress(relayerWallet.account.address),
@@ -46,51 +46,52 @@ function withdrawalArgs(root: Hex, nullifier: Hex, recipient: Address, relayer: 
 
 describe("TAOConfluxia deposits", () => {
   test("stores the pool settings and rejects a zero denomination", async () => {
-    const { pool, verifier, hasher, minerPool } = await networkHelpers.loadFixture(deployPool);
+    const { pool, verifier, hasher, feeManager } = await networkHelpers.loadFixture(deployPool);
     assert.equal(await pool.read.denomination(), denomination);
     assert.equal(getAddress(await pool.read.verifier()), getAddress(verifier.address));
     assert.equal(getAddress(await pool.read.hasher()), getAddress(hasher.address));
-    assert.equal(getAddress(await pool.read.minerPool()), getAddress(minerPool.address));
+    assert.equal(getAddress(await pool.read.feeManager()), getAddress(feeManager.address));
+    assert.equal(getAddress(await pool.read.minerPool()), getAddress(feeManager.address));
     await assert.rejects(
-      viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, 0n, treeHeight, minerPool.address]),
+      viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, 0n, treeHeight, feeManager.address]),
       /denomination should be greater than 0/,
     );
   });
 
   test("requires the 20-level tree used by the bundled verifier", async () => {
-    const { pool, hasher, minerPool } = await networkHelpers.loadFixture(deployPool);
+    const { pool, hasher, feeManager } = await networkHelpers.loadFixture(deployPool);
     const verifier = await viem.deployContract("Verifier");
     const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
     for (const height of [0, 1, 6, 19, 21, 31, 32, 2 ** 32 - 1]) {
       const data = encodeDeployData({
         abi: pool.abi,
         bytecode,
-        args: [verifier.address, hasher.address, denomination, height, minerPool.address],
+        args: [verifier.address, hasher.address, denomination, height, feeManager.address],
       });
       await viem.assertions.revertWithCustomErrorWithArgs(
         publicClient.call({ data }), pool, "InvalidMerkleTreeHeight", [height],
       );
     }
     const verifiedPool = await viem.deployContract("TAOConfluxia", [
-      verifier.address, hasher.address, denomination, treeHeight, minerPool.address,
+      verifier.address, hasher.address, denomination, treeHeight, feeManager.address,
     ]);
     assert.equal(await verifiedPool.read.levels(), treeHeight);
   });
 
   test("rejects a verifier address without deployed code", async () => {
-    const { pool, hasher, minerPool, recipient } = await networkHelpers.loadFixture(deployPool);
+    const { pool, hasher, feeManager, recipient } = await networkHelpers.loadFixture(deployPool);
     const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
     for (const invalidVerifier of [zeroAddress, recipient]) {
       const data = encodeDeployData({
         abi: pool.abi,
         bytecode,
-        args: [invalidVerifier, hasher.address, denomination, treeHeight, minerPool.address],
+        args: [invalidVerifier, hasher.address, denomination, treeHeight, feeManager.address],
       });
       await viem.assertions.revertWithCustomError(publicClient.call({ data }), pool, "InvalidVerifier");
     }
   });
 
-  test("rejects a zero address, an EOA, and an unrelated contract as its shared miner pool", async () => {
+  test("rejects a zero address, an EOA, and an unrelated contract as its shared fee manager", async () => {
     const { pool, verifier, hasher, recipient } = await networkHelpers.loadFixture(deployPool);
     const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
     for (const invalidPool of [zeroAddress, recipient, verifier.address]) {
@@ -99,7 +100,7 @@ describe("TAOConfluxia deposits", () => {
         bytecode,
         args: [verifier.address, hasher.address, denomination, treeHeight, invalidPool],
       });
-      await viem.assertions.revertWithCustomError(publicClient.call({ data }), pool, "InvalidMinerPool");
+      await viem.assertions.revertWithCustomError(publicClient.call({ data }), pool, "InvalidFeeManager");
     }
   });
 
@@ -152,7 +153,7 @@ describe("TAOConfluxia deposits", () => {
   });
 
   test("rejects an out-of-field commitment and refuses a deposit into a full tree", async () => {
-    const { pool, hasher, verifier, minerPool } = await networkHelpers.loadFixture(deployPool);
+    const { pool, hasher, verifier, feeManager } = await networkHelpers.loadFixture(deployPool);
     const invalid = word(await pool.read.FIELD_SIZE());
     await viem.assertions.revertWith(
       pool.write.deposit([invalid], { value: denomination }), "_left should be inside the field",
@@ -160,7 +161,7 @@ describe("TAOConfluxia deposits", () => {
     assert.equal(await pool.read.commitments([invalid]), false);
 
     const fullPool = await viem.deployContract(
-      "FullTAOConfluxiaMock", [verifier.address, hasher.address, denomination, minerPool.address],
+      "FullTAOConfluxiaMock", [verifier.address, hasher.address, denomination, feeManager.address],
     );
     const fullRoot = await fullPool.read.getLastRoot();
     await viem.assertions.revertWith(
@@ -242,10 +243,10 @@ describe("TAOConfluxia withdrawals", () => {
   });
 
   test("preserves funds and the nullifier when the real verifier rejects or reverts", async () => {
-    const { hasher, minerPool, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
+    const { hasher, feeManager, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
     const verifier = await viem.deployContract("Verifier");
     const pool = await viem.deployContract(
-      "TAOConfluxia", [verifier.address, hasher.address, denomination, treeHeight, minerPool.address],
+      "TAOConfluxia", [verifier.address, hasher.address, denomination, treeHeight, feeManager.address],
     );
     await pool.write.deposit([firstCommitment], { value: denomination });
     const root = await pool.read.getLastRoot();

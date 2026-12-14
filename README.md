@@ -15,32 +15,36 @@ yarn test
 
 ## Deploy the verifier
 
-Run `yarn deploy:simulate` to deploy the Confluxia v1 Groth16 verifier to an in-memory Hardhat network. To generate proofs for this verifier, use the v1 proving key and a 20-level tree. The [ceremony record](ceremony/v1/README.md) documents the artifacts and how to verify the key. The `TAOConfluxia` constructor takes the verifier address, a compatible MiMC hasher address, its denomination in EVM wei (1 TAO = 10¹⁸ wei), the required tree height of `20`, and the shared `ConfluxiaMinerPool` address. Other heights revert during deployment.
+Run `yarn deploy:simulate` to deploy the Confluxia v1 Groth16 verifier to an in-memory Hardhat network. To generate proofs for this verifier, use the v1 proving key and a 20-level tree. The [ceremony record](ceremony/v1/README.md) documents the artifacts and how to verify the key. The `TAOConfluxia` constructor takes the verifier address, a compatible MiMC hasher address, its denomination in EVM wei (1 TAO = 10¹⁸ wei), the required tree height of `20`, and the shared `ConfluxiaFeeManager` address. Other heights revert during deployment.
 
 New pools use `uint256(keccak256("confluxia")) % FIELD_SIZE` as their empty-leaf value. Off-chain proof builders should read `ZERO_VALUE()` from the target pool and derive the higher empty nodes with the same MiMC hash used by the contract.
 
 For a local JSON-RPC deployment, start `yarn node:local` in one terminal and run `yarn deploy:local` from another. Inspect the deployment with `yarn hardhat ignition status chain-31337`. Restarting the local node starts a fresh chain. If you deploy after a restart, use a new deployment ID, for example `yarn deploy:local --deployment-id local-verifier-2`.
 
-## ConfluxiaMinerPool
+## ConfluxiaFeeManager
 
-Deploy one `ConfluxiaMinerPool` per network with a fee owner and an EVM treasury. Pass that contract's address as the last constructor argument to each `TAOConfluxia` denomination pool. Each denomination pool holds its own deposits and Merkle history. The connected pools share the fee rate and treasury.
+Deploy one `ConfluxiaFeeManager` per network with a fee owner and an EVM treasury. Pass that contract's address as the last constructor argument to each `TAOConfluxia` denomination pool. Each denomination pool holds its own deposits and Merkle history. The connected pools share the fee rate and treasury.
 
 Wallet-to-miner selections belong in access-controlled application storage off-chain. Use aggregate statistics when miners need reporting without users' wallet addresses. Links published by earlier deployments remain visible in chain history.
 
-The fee starts at zero. The owner can call `setWithdrawalFeeBps` with `0` through `10` basis points (0% through 0.1%) and `setFeeTreasury(address)` to update the treasury. OpenZeppelin's `transferOwnership` hands off both controls. `renounceOwnership` permanently freezes the current rate and treasury.
+The fee starts at zero. The owner can schedule one withdrawal fee change at a time using `scheduleWithdrawalFeeUpdate`, with a rate from `0` through `10` basis points (0% through 0.1%). Anyone can read the scheduled rate and earliest execution time through `pendingWithdrawalFeeUpdate()` or the `WithdrawalFeeUpdateScheduled` event. The active rate changes when anyone calls `executeWithdrawalFeeUpdate()` at least 24 hours after scheduling. The owner can cancel a scheduled change, and a replacement starts a fresh 24-hour notice period.
+
+The owner can update the treasury immediately with `setFeeTreasury(address)`. OpenZeppelin's `transferOwnership` hands off owner controls. `renounceOwnership` cancels any pending fee update and permanently freezes the current rate and treasury.
 
 `protocolFee(denomination)` quotes the fee in wei at the current rate. On Bittensor mainnet and testnet, the quote rounds down to whole rao (1 rao = 10⁹ EVM wei). The shared contract accepts fee contributions in whole rao on those networks. Each successful withdrawal pays the denomination minus the relayer and protocol fees to the recipient and forwards the protocol fee to the shared contract. Anyone can call `claimProtocolFees()` to send all accrued fees to the treasury configured at the start of the claim, including fees accrued before a treasury change.
 
 ### Update the withdrawal fee
 
-Set the corresponding `BITTENSOR_TESTNET_PRIVATE_KEY` or `BITTENSOR_MAINNET_PRIVATE_KEY` in the contracts project's `.env` to the shared miner pool owner's key. Pass the fee as an integer from `0` to `10` basis points. For example, `5` charges `0.05%` and `0` disables the fee.
+To schedule or cancel, set the corresponding `BITTENSOR_TESTNET_PRIVATE_KEY` or `BITTENSOR_MAINNET_PRIVATE_KEY` in the contracts project's `.env` to the fee manager owner's key. Pass the proposed fee as an integer from `0` to `10` basis points. For example, `5` is `0.05%` and `0` disables the fee once executed.
 
 ```sh
 yarn fees:bittensor:testnet 5
-yarn fees:bittensor:mainnet 5
+yarn fees:bittensor:testnet status
+yarn fees:bittensor:testnet execute
+yarn fees:bittensor:testnet cancel
 ```
 
-Run the command for the network you want to update. The script reads the shared miner pool address from that chain's Ignition deployment. Set `CONFLUXIA_TESTNET_MINER_POOL_ADDRESS` or `CONFLUXIA_MAINNET_MINER_POOL_ADDRESS` in `.env` to target a specific miner pool. The update applies to all denomination pools that share that contract. Rerunning with the current fee skips the transaction.
+Use `fees:bittensor:mainnet` for mainnet. The `status` command is read-only and can run without a private key. The `execute` command uses any funded signer after the deadline. The script reads the fee manager address from that chain's Ignition deployment. Set `CONFLUXIA_TESTNET_FEE_MANAGER_ADDRESS` or `CONFLUXIA_MAINNET_FEE_MANAGER_ADDRESS` in `.env` to target a specific fee manager. The executed rate applies to all denomination pools connected to it.
 
 ## Deploy to Bittensor EVM
 
@@ -49,7 +53,7 @@ Run the command for the network you want to update. The script reads the shared 
 | `bittensorMainnet` | 964 | `https://lite.chain.opentensor.ai` |
 | `bittensorTestnet` | 945 | `https://test.chain.opentensor.ai` |
 
-Copy `.env.example` to `.env` in the project root if you do not already have one. Fill in the private key for a funded account and the treasury address for the network you want to deploy to. The script deploys separate pools for `0.1`, `1`, `10`, `100`, and `1000` TAO. Each pool uses a 20-level tree and shares the network's verifier, MiMC hasher, and fee pool. A new fee pool starts with a zero withdrawal fee.
+Copy `.env.example` to `.env` in the project root if you do not already have one. Fill in the private key for a funded account and the treasury address for the network you want to deploy to. The script deploys separate pools for `0.1`, `1`, `10`, `100`, and `1000` TAO. Each pool uses a 20-level tree and shares the network's verifier, MiMC hasher, and fee manager. A new fee manager starts with a zero withdrawal fee.
 
 ### Testnet
 
@@ -65,7 +69,7 @@ yarn deploy:bittensor:mainnet:stack
 
 The script uses the deployer as fee owner. Git ignores the local `.env` file.
 
-Ignition records addresses in `ignition/deployments/chain-945/` for testnet and `ignition/deployments/chain-964/` for mainnet. Rerun the same command with the same settings to resume an interrupted deployment. Keep the journal when moving to the stricter verifier. Ignition reuses the MiMC hasher and miner pool recorded there and deploys a new verifier and denomination pools. Earlier pools retain the verifier address set by their constructor. The verifier-only commands `yarn deploy:bittensor:testnet` and `yarn deploy:bittensor:mainnet` use the same journals.
+Ignition records addresses in `ignition/deployments/chain-945/` for testnet and `ignition/deployments/chain-964/` for mainnet. Rerun the same command with the same settings to resume an interrupted deployment. Keep the journal when deploying the timelock release. Ignition reuses the MiMC hasher and current verifier recorded there and deploys a new fee manager and denomination pools. Earlier pools keep their original fee contract and their notes must be redeemed at the pool that accepted them. The verifier-only commands `yarn deploy:bittensor:testnet` and `yarn deploy:bittensor:mainnet` use the same journals.
 
 The stack script spaces its RPC calls and retries reads after rate limits, transient connection failures, and gateway errors. It uses the server's `Retry-After` delay when provided. If the endpoint remains unreliable, keep the deployment journal and set `BITTENSOR_TESTNET_RPC_URL` or `BITTENSOR_MAINNET_RPC_URL` in `.env` to use another endpoint on the same chain.
 

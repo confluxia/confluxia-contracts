@@ -4,12 +4,12 @@
 pragma solidity ^0.8.24;
 
 import "./Confluxia.sol";
-import {ConfluxiaMinerPool} from "./ConfluxiaMinerPool.sol";
+import {ConfluxiaFeeManager} from "./ConfluxiaFeeManager.sol";
 
 contract TAOConfluxia is Confluxia {
-  ConfluxiaMinerPool public immutable minerPool;
+  ConfluxiaFeeManager public immutable feeManager;
 
-  error InvalidMinerPool();
+  error InvalidFeeManager();
   error CombinedFeesExceedDenomination();
 
   constructor(
@@ -17,14 +17,24 @@ contract TAOConfluxia is Confluxia {
     IHasher _hasher,
     uint256 _denomination,
     uint32 _merkleTreeHeight,
-    ConfluxiaMinerPool _minerPool
+    ConfluxiaFeeManager _feeManager
   ) Confluxia(_verifier, _hasher, _denomination, _merkleTreeHeight) {
-    if (address(_minerPool).code.length == 0) revert InvalidMinerPool();
-    (bool quotesFees, bytes memory quote) = address(_minerPool).staticcall(
-      abi.encodeCall(ConfluxiaMinerPool.protocolFee, (_denomination))
+    if (address(_feeManager).code.length == 0) revert InvalidFeeManager();
+    (bool quotesFees, bytes memory quote) = address(_feeManager).staticcall(
+      abi.encodeCall(ConfluxiaFeeManager.protocolFee, (_denomination))
     );
-    if (!quotesFees || quote.length != 32) revert InvalidMinerPool();
-    minerPool = _minerPool;
+    if (!quotesFees || quote.length != 32) revert InvalidFeeManager();
+    try _feeManager.WITHDRAWAL_FEE_DELAY() returns (uint64 delay) {
+      if (delay < 1 days) revert InvalidFeeManager();
+    } catch {
+      revert InvalidFeeManager();
+    }
+    feeManager = _feeManager;
+  }
+
+  /// @notice Returns the fee manager for clients using the previous getter name.
+  function minerPool() external view returns (address) {
+    return address(feeManager);
   }
 
   function _processDeposit() internal override {
@@ -42,9 +52,9 @@ contract TAOConfluxia is Confluxia {
     require(_refund == 0, "Native withdrawals do not support refunds");
 
     uint256 amountAfterRelayer = denomination - _fee;
-    uint256 protocolFee = minerPool.protocolFee(denomination);
+    uint256 protocolFee = feeManager.protocolFee(denomination);
     if (protocolFee > amountAfterRelayer) revert CombinedFeesExceedDenomination();
-    if (protocolFee != 0) minerPool.accrueProtocolFee{ value: protocolFee }();
+    if (protocolFee != 0) feeManager.accrueProtocolFee{ value: protocolFee }();
 
     (bool success, ) = _recipient.call{ value: amountAfterRelayer - protocolFee }("");
     require(success, "payment to _recipient did not go thru");
