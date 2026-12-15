@@ -38,7 +38,7 @@ export function buildConfluxiaStack(moduleId: string) {
       const denomination = parseEther(amount);
       // Earlier pools retain their original fee contract.
       const pool = m.contract("TAOConfluxia", [verifier, hasher, denomination, 20, feeManager], {
-        id: `TAOConfluxiaV3_${amount.replace(".", "_")}`,
+        id: `TAOConfluxia_${amount.replace(".", "_")}`,
       });
       return [amount, pool] as const;
     });
