@@ -4,33 +4,11 @@ import { network } from "hardhat";
 import { concatHex, encodeAbiParameters, maxUint256, slice, size } from "viem";
 
 import confluxiaVerifierModule from "../ignition/modules/ConfluxiaVerifier.js";
+import { proofWords, publicInputs, type ProofWords, type PublicInputs } from "../scripts/known-proof.js";
 
 const { ignition, viem, networkHelpers } = await network.create("default");
 const baseField = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
 const scalarField = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
-type ProofWords = [bigint, bigint, bigint, bigint, bigint, bigint, bigint, bigint];
-type PublicInputs = [bigint, bigint, bigint, bigint, bigint, bigint];
-
-// Confluxia v1 proof for a 20-level tree seeded with the pool's ZERO_VALUE.
-// The note uses the public test witness nullifier=1, secret=2 at leaf index 0.
-const proofWords: ProofWords = [
-  0x0c6c2784452d63055fbfa1170e5f315347f83e3ff18debc0b74737a21bd87412n,
-  0x0520ea9b7db9b34de36410bd521e46df5c6d0eaf784e9ecc473f4323f188b5d3n,
-  0x130f20613c675235bd6ba99384974a6c324418a3fcc25e57aa0a528adc521f17n,
-  0x1f8612d1e3c8155bc53cc0c79ece97ab4423633f46711027be87099a2e387b82n,
-  0x1f0bbe8936ea5d3655f0bc43f227b3a9a8f115916e7d6918205689cfa8d5dd70n,
-  0x07d2fd5e42a47a670a8912d626eebf066aae320e537f69339cba25bcd107ca99n,
-  0x0e92a1a3de9d006c1c993139121f7720407b1f142b0bc6d9e7d465c2e27033cdn,
-  0x0480540cc1632a12cdd62f98f81e0265c3fbad6e2afba8bdbb7838112542d011n,
-];
-const publicInputs: PublicInputs = [
-  11473353956606324411313882533915818929789291725179009753548999087219810411692n,
-  15188759486016725868344403663296721188374024430739473840722227864599086804552n,
-  0x70997970c51812dc3a010c7d01b50e0d17dc79c8n,
-  0x3c44cdddb6a900fa2b585dd299e03d12fa4293bcn,
-  1_000_000_000n,
-  0n,
-];
 
 // Proof and public inputs from the previous verification key.
 const legacyProofWords: ProofWords = [
@@ -69,6 +47,18 @@ describe("Confluxia verifier", () => {
     const { verifier } = await networkHelpers.loadFixture(deployVerifier);
     assert.equal(await verifier.read.verifyProof([validProof, publicInputs]), true);
   });
+
+  for (const chainId of [945, 964]) {
+    test(`falls back to a working BN254 addition precompile on chain ${chainId}`, async () => {
+      // Hardhat has addition at 0x06 and BLAKE2 at 0x09, as if Bittensor had moved to the Ethereum layout.
+      const bittensor = await network.create({ network: "default", override: { chainId } });
+      const verifier = await bittensor.viem.deployContract("Verifier");
+      assert.equal(await verifier.read.verifyProof([validProof, publicInputs]), true);
+      const changed: PublicInputs = [...publicInputs];
+      changed[2] += 1n;
+      assert.equal(await verifier.read.verifyProof([validProof, changed]), false);
+    });
+  }
 
   test("rejects a proof generated with the previous proving key", async () => {
     const { verifier } = await networkHelpers.loadFixture(deployVerifier);

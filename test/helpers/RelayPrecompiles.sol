@@ -9,6 +9,24 @@ contract RelayPrecompiles {
   bool public fail;
   bool public skipReturn;
   bytes32 public destination;
+  // Test hotkey 727 unless swapHotkey moved the stake.
+  bytes32 private swapped;
+  uint256 public exitDust;
+  bool public enforceAllowance;
+  mapping(address => mapping(address => uint256)) public allowance;
+
+  uint256 private customSubnet;
+
+  function setSubnet(uint256 netuid) external { customSubnet = netuid; }
+  function subnet() private view returns (uint256) { return customSubnet == 0 ? 727 : customSubnet; }
+  function swapHotkey(bytes32 hotkey) external { swapped = hotkey; }
+  function setExitDust(uint256 amount) external { exitDust = amount; }
+  function requireAllowance() external { enforceAllowance = true; }
+  function approve(address spender, uint256 netuid, uint256 amount) external {
+    require(netuid == subnet());
+    allowance[msg.sender][spender] = amount;
+  }
+  function held() private view returns (bytes32) { return swapped == 0 ? bytes32(uint256(727)) : swapped; }
   uint256 public spot;
   uint256 public moving;
   uint256 public sale;
@@ -29,28 +47,29 @@ contract RelayPrecompiles {
     return bytes32(uint256(uint160(who)));
   }
   function getStake(bytes32 hotkey, bytes32, uint256 netuid) external view returns (uint256) {
-    require(netuid == 727 && hotkey == bytes32(uint256(727)));
-    return custody;
+    require(netuid == subnet());
+    return hotkey == held() ? custody : 0;
   }
-  function transferStakeFrom(address, address target, bytes32 hotkey, uint256 from, uint256 to, uint256 amount) external {
-    require(!fail && from == 727 && to == 727 && msg.sender == target && hotkey == bytes32(uint256(727)));
+  function transferStakeFrom(address source, address target, bytes32 hotkey, uint256 from, uint256 to, uint256 amount) external {
+    require(!fail && from == subnet() && to == subnet() && msg.sender == target && hotkey == held());
+    if (enforceAllowance) allowance[source][msg.sender] -= amount;
     custody += amount - haircut + extra;
   }
   function transferStake(bytes32 who, bytes32 hotkey, uint256 from, uint256 to, uint256 amount) external {
-    require(!fail && from == 727 && to == 727 && hotkey == bytes32(uint256(727)));
+    require(!fail && from == subnet() && to == subnet() && hotkey == held());
     destination = who;
-    if (!skipReturn) custody -= amount;
+    if (!skipReturn) custody = custody - amount + exitDust;
   }
   function getAlphaPrice(uint16 id) external view returns (uint256) {
-    require(id == 727);
+    require(id == subnet());
     return spot;
   }
   function getMovingAlphaPrice(uint16 id) external view returns (uint256) {
-    require(id == 727);
+    require(id == subnet());
     return moving;
   }
   function simSwapAlphaForTao(uint16 id, uint64) external view returns (uint256) {
-    require(id == 727);
+    require(id == subnet());
     return sale;
   }
 }

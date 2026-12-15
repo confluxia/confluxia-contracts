@@ -18,13 +18,22 @@ interface IPrices {
     function simSwapAlphaForTao(uint16, uint64) external view returns (uint256);
 }
 
-/// SN727 staking is restricted to testnet. Fees are independent of staking.
+/// Manages the shared withdrawal fee and, optionally, operator stake on one subnet chosen at deployment.
+/// Shares are claims on that subnet's alpha, so the netuid cannot change while the contract is in use.
 contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   uint16 public constant MAX_WITHDRAWAL_FEE_BPS = 10;
   uint64 public constant WITHDRAWAL_FEE_DELAY = 1 days;
   uint256 private constant BASIS_POINTS = 10_000;
-  // Bittensor settles native transfers in whole rao even when msg.value includes fractional rao.
-  uint256 private immutable settlementUnit;
+  /// @notice A scheduled change that is not applied within this window must be rescheduled.
+  uint64 public constant EXECUTION_WINDOW = 7 days;
+  /// @notice Notice period for delegate changes and exit delay increases.
+  uint64 public constant ADMIN_NOTICE = 1 days;
+  /// @notice Anyone can lift a freeze that the admins have not resolved within this period.
+  uint64 public constant MAX_FREEZE = 30 days;
+  /// @notice Allowed difference, in alpha rao, between requested and settled stake movements.
+  uint256 public constant STAKE_TOLERANCE = 2;
+  /// @notice Bittensor settles native transfers in whole rao even when msg.value includes fractional rao.
+  uint256 public immutable settlementUnit;
 
   address payable public feeTreasury;
   uint16 public withdrawalFeeBps;
@@ -47,13 +56,25 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   error InvalidStakeTransfer();
   error InsufficientShares();
   error ExitLocked();
-  error WrongNetwork();
+  error StakingDisabled();
   error InvalidTreasury();
   error FeeAboveMaximum(uint16 feeBps);
   error FeeUnchanged();
   error FeeUpdateAlreadyScheduled();
   error NoScheduledFeeUpdate();
   error FeeUpdateNotReady(uint64 executeAfter);
+  error FeeUpdateExpired(uint64 expiredAt);
+  error UpdateAlreadyScheduled();
+  error NoScheduledUpdate();
+  error UpdateNotReady(uint64 executeAfter);
+  error UpdateExpired(uint64 expiredAt);
+  error CustodyLost();
+  error CustodyIntact();
+  error BelowMinimum(uint256 amount);
+  error FreezeNotExpired(uint256 expiresAt);
+  error FreezeBlocked(uint256 until);
+  error SharesOutstanding();
+  error NativeTransferFailed();
   error EmptyProtocolFee();
   error InvalidProtocolFeePrecision();
   error NoFeesToClaim();
@@ -69,13 +90,30 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   IStakeV2 constant STAKE = IStakeV2(address(0x805));
   IPrices constant PRICES = IPrices(address(0x808));
   IMapping constant MAPPING = IMapping(address(0x80c));
-  uint16 public constant NETUID = 727;
-  uint64 public exitDelay = 7 days;
-  bytes32 public immutable delegate;
+  /// @notice Subnet whose alpha is staked here. Zero means that this manager only handles fees.
+  uint16 public immutable NETUID;
+  bytes32 public delegate;
   uint256 public totalShares;
+  /// @notice Alpha expected under the current delegate. Emissions can only raise the real balance above it.
+  uint256 public recordedCustody;
+
+  struct DelegateUpdate {
+    bytes32 delegate;
+    uint64 executeAfter;
+  }
+  struct ExitDelayIncrease {
+    uint64 delay;
+    uint64 effectiveAt;
+  }
+
+  DelegateUpdate public pendingDelegateUpdate;
+  ExitDelayIncrease public pendingExitDelay;
+  uint64 private baseExitDelay = 7 days;
   mapping(address => uint256) public shares;
   mapping(address => uint256) public unlockAt;
   mapping(address => bytes32) public frozen;
+  mapping(address => uint256) public frozenAt;
+  mapping(address => uint256) public freezeBlockedUntil;
   mapping(bytes32 => bool) public usedEvidence;
   event Staked(address indexed operator, uint256 alpha, uint256 units);
   event ExitRequested(address indexed operator, uint256 when);
@@ -84,10 +122,18 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
 
   bytes32 public constant FREEZER_ROLE = keccak256("FREEZER_ROLE");
   event ExitDelayUpdated(uint64 previousDelay, uint64 newDelay);
+  event ExitDelayIncreaseScheduled(uint64 newDelay, uint64 effectiveAt);
+  event DelegateUpdateScheduled(bytes32 indexed delegate, uint64 executeAfter);
+  event DelegateUpdateCancelled(bytes32 indexed delegate);
+  event DelegateUpdated(bytes32 indexed previousDelegate, bytes32 indexed newDelegate);
+  event TaoRedeemed(address indexed operator, uint256 amount);
+  event SurplusSwept(address indexed treasury, uint256 amount);
 
-  constructor(address admin, address payable treasury, bytes32 target, address freezer) {
+  constructor(address admin, address payable treasury, uint16 netuid, bytes32 target, address freezer) {
     settlementUnit = (block.chainid == 964 || block.chainid == 945) ? 1e9 : 1;
-    if (target == 0) revert InvalidDelegate();
+    // Staking needs both a subnet and a hotkey. Leave both zero for a fee-only manager.
+    if ((netuid == 0) != (target == 0)) revert InvalidDelegate();
+    NETUID = netuid;
     delegate = target;
     _grantRole(DEFAULT_ADMIN_ROLE, admin);
     if (freezer != address(0)) _grantRole(FREEZER_ROLE, freezer);
@@ -108,24 +154,89 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     return super._revokeRole(role, account);
   }
 
+  /// @notice Delay applied to new exit requests.
+  function exitDelay() public view returns (uint64) {
+    ExitDelayIncrease memory pending = pendingExitDelay;
+    return pending.effectiveAt != 0 && block.timestamp >= pending.effectiveAt ? pending.delay : baseExitDelay;
+  }
+
+  /// @notice Increases apply after ADMIN_NOTICE so that operators can request an exit first.
+  /// Decreases apply immediately. Any call replaces a pending increase.
   /// Existing exit requests retain their original unlock timestamp.
   function setExitDelay(uint64 newDelay) external onlyRole(DEFAULT_ADMIN_ROLE) {
     if (newDelay < 1 hours || newDelay > 365 days) revert InvalidTimelock();
-    emit ExitDelayUpdated(exitDelay, newDelay);
-    exitDelay = newDelay;
+    uint64 previous = exitDelay();
+    if (newDelay > previous) {
+      uint64 effectiveAt = uint64(block.timestamp) + ADMIN_NOTICE;
+      baseExitDelay = previous;
+      pendingExitDelay = ExitDelayIncrease(newDelay, effectiveAt);
+      emit ExitDelayIncreaseScheduled(newDelay, effectiveAt);
+    } else {
+      baseExitDelay = newDelay;
+      delete pendingExitDelay;
+      emit ExitDelayUpdated(previous, newDelay);
+    }
+  }
+
+  /// @notice Follow the delegation target after its owner swaps the hotkey.
+  function scheduleDelegateUpdate(bytes32 newDelegate) external onlyRole(DEFAULT_ADMIN_ROLE) {
+    if (NETUID == 0) revert StakingDisabled();
+    if (newDelegate == 0 || newDelegate == delegate) revert InvalidDelegate();
+    if (pendingDelegateUpdate.executeAfter != 0) revert UpdateAlreadyScheduled();
+    uint64 executeAfter = uint64(block.timestamp) + ADMIN_NOTICE;
+    pendingDelegateUpdate = DelegateUpdate(newDelegate, executeAfter);
+    emit DelegateUpdateScheduled(newDelegate, executeAfter);
+  }
+
+  function cancelDelegateUpdate() external onlyRole(DEFAULT_ADMIN_ROLE) {
+    DelegateUpdate memory update = pendingDelegateUpdate;
+    if (update.executeAfter == 0) revert NoScheduledUpdate();
+    delete pendingDelegateUpdate;
+    emit DelegateUpdateCancelled(update.delegate);
+  }
+
+  /// @notice Anyone can apply the change once the operators' stake is already held under the new hotkey.
+  function executeDelegateUpdate() external nonReentrant {
+    DelegateUpdate memory update = pendingDelegateUpdate;
+    if (update.executeAfter == 0) revert NoScheduledUpdate();
+    if (block.timestamp < update.executeAfter) revert UpdateNotReady(update.executeAfter);
+    uint64 expiry = update.executeAfter + EXECUTION_WINDOW;
+    if (block.timestamp >= expiry) revert UpdateExpired(expiry);
+    if (_custodyLost(_stakeUnder(update.delegate))) revert CustodyLost();
+    emit DelegateUpdated(delegate, update.delegate);
+    delegate = update.delegate;
+    delete pendingDelegateUpdate;
   }
 
   function freeze(address operator, bytes32 evidence) external onlyRole(FREEZER_ROLE) {
     if (shares[operator] == 0 || frozen[operator] != 0) revert InvalidPosition();
     if (evidence == 0 || usedEvidence[evidence]) revert InvalidEvidence();
+    if (block.timestamp < freezeBlockedUntil[operator]) revert FreezeBlocked(freezeBlockedUntil[operator]);
     usedEvidence[evidence] = true;
     frozen[operator] = evidence;
+    frozenAt[operator] = block.timestamp;
     emit FreezeChanged(operator, evidence, true);
   }
 
   function resolve(address operator, bytes32 evidence) external onlyRole(DEFAULT_ADMIN_ROLE) {
     if (evidence == 0 || frozen[operator] != evidence) revert InvalidEvidence();
+    _unfreeze(operator, evidence);
+  }
+
+  /// @notice Anyone can lift an unresolved freeze after MAX_FREEZE.
+  /// New freezes are then blocked long enough for the operator to complete a full exit.
+  function releaseExpiredFreeze(address operator) external {
+    bytes32 evidence = frozen[operator];
+    if (evidence == 0) revert InvalidPosition();
+    uint256 expiresAt = frozenAt[operator] + MAX_FREEZE;
+    if (block.timestamp < expiresAt) revert FreezeNotExpired(expiresAt);
+    freezeBlockedUntil[operator] = block.timestamp + exitDelay() + ADMIN_NOTICE;
+    _unfreeze(operator, evidence);
+  }
+
+  function _unfreeze(address operator, bytes32 evidence) private {
     delete frozen[operator];
+    delete frozenAt[operator];
     emit FreezeChanged(operator, evidence, false);
   }
 
@@ -145,11 +256,14 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     _cancelWithdrawalFeeUpdate(update);
   }
 
-  /// @notice Anyone can apply the scheduled rate once the notice period has passed.
+  /// @notice Anyone can apply the scheduled rate within EXECUTION_WINDOW after the notice period.
+  /// An expired change must be cancelled before another can be scheduled.
   function executeWithdrawalFeeUpdate() external {
     FeeUpdate memory update = pendingWithdrawalFeeUpdate;
     if (update.executeAfter == 0) revert NoScheduledFeeUpdate();
     if (block.timestamp < update.executeAfter) revert FeeUpdateNotReady(update.executeAfter);
+    uint64 expiry = update.executeAfter + EXECUTION_WINDOW;
+    if (block.timestamp >= expiry) revert FeeUpdateExpired(expiry);
 
     delete pendingWithdrawalFeeUpdate;
     uint16 previousFeeBps = withdrawalFeeBps;
@@ -203,7 +317,16 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   }
 
   function balance() public view returns (uint256) {
-    return STAKE.getStake(delegate, MAPPING.addressMapping(address(this)), NETUID);
+    return _stakeUnder(delegate);
+  }
+
+  function _stakeUnder(bytes32 hotkey) private view returns (uint256) {
+    return STAKE.getStake(hotkey, MAPPING.addressMapping(address(this)), NETUID);
+  }
+
+  /// @dev True if the alpha backing the shares has moved to another hotkey or been converted to TAO.
+  function _custodyLost(uint256 held) private view returns (bool) {
+    return totalShares != 0 && (held == 0 || held + STAKE_TOLERANCE < recordedCustody);
   }
 
   // 0x805 is a native precompile with no bytecode. Solidity checks EXTCODESIZE
@@ -214,19 +337,24 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   }
 
   function stake(uint64 amount, uint256 minShares) external nonReentrant {
-    if (block.chainid != 945) revert WrongNetwork();
+    if (NETUID == 0) revert StakingDisabled();
     if (amount == 0 || unlockAt[msg.sender] != 0 || frozen[msg.sender] != 0) revert InvalidPosition();
     uint256 beforeBalance = balance();
+    // Shares priced against missing custody would dilute everyone once the custody is found again.
+    if (_custodyLost(beforeBalance)) revert CustodyLost();
     moveStake(abi.encodeCall(IStakeV2.transferStakeFrom,
         (msg.sender, address(this), delegate, NETUID, NETUID, amount)));
     uint256 afterBalance = balance();
-    if (afterBalance <= beforeBalance || (beforeBalance == 0 && totalShares != 0)) revert InvalidStakeTransfer();
+    if (afterBalance <= beforeBalance) revert InvalidStakeTransfer();
     uint256 received = afterBalance - beforeBalance;
-    if (received > amount) revert InvalidStakeTransfer();
+    if (received > uint256(amount) + STAKE_TOLERANCE) revert InvalidStakeTransfer();
+    // Rounding in the depositor's favor stays with the pool.
+    if (received > amount) received = amount;
     uint256 units = totalShares == 0 ? received * 1e9 : received * totalShares / beforeBalance;
     if (units == 0 || units < minShares) revert InsufficientShares();
     shares[msg.sender] += units;
     totalShares += units;
+    recordedCustody = afterBalance;
     emit Staked(msg.sender, received, units);
   }
 
@@ -247,21 +375,81 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
 
   function requestExit() external {
     if (shares[msg.sender] == 0 || unlockAt[msg.sender] != 0 || frozen[msg.sender] != 0) revert InvalidPosition();
-    unlockAt[msg.sender] = block.timestamp + exitDelay;
+    unlockAt[msg.sender] = block.timestamp + exitDelay();
     emit ExitRequested(msg.sender, unlockAt[msg.sender]);
   }
 
+  /// @notice Withdraw the whole position. Reverts if alpha is missing, so that shares are not burned for dust.
   function exit() external nonReentrant {
-    if (unlockAt[msg.sender] == 0 || block.timestamp < unlockAt[msg.sender] || frozen[msg.sender] != 0) revert ExitLocked();
+    if (_custodyLost(balance())) revert CustodyLost();
+    _exit(0);
+  }
+
+  /// @notice Exit even if alpha is missing, accepting any payout of at least minAlpha.
+  function exitWithMinimum(uint256 minAlpha) external nonReentrant {
+    _exit(minAlpha);
+  }
+
+  function _exit(uint256 minAlpha) private {
+    _requireUnlocked();
     uint256 beforeBalance = balance();
+    bool lost = _custodyLost(beforeBalance);
     uint256 amount = beforeBalance * shares[msg.sender] / totalShares;
     if (amount == 0) revert InvalidPosition();
-    totalShares -= shares[msg.sender];
-    delete shares[msg.sender];
-    delete unlockAt[msg.sender];
+    _burnPosition();
     moveStake(abi.encodeCall(IStakeV2.transferStake,
         (MAPPING.addressMapping(msg.sender), delegate, NETUID, NETUID, amount)));
-    if (balance() != beforeBalance - amount) revert InvalidStakeTransfer();
-    emit Exited(msg.sender, amount);
+    uint256 afterBalance = balance();
+    if (afterBalance >= beforeBalance) revert InvalidStakeTransfer();
+    uint256 moved = beforeBalance - afterBalance;
+    if (moved + STAKE_TOLERANCE < amount || moved > amount + STAKE_TOLERANCE) revert InvalidStakeTransfer();
+    if (moved < minAlpha) revert BelowMinimum(moved);
+    // After a loss, keep the remaining holders' expected custody so that staking stays closed.
+    if (!lost) recordedCustody = totalShares == 0 ? 0 : afterBalance;
+    emit Exited(msg.sender, moved);
+  }
+
+  /// @notice If the subnet's alpha was converted to TAO and credited here, burn an unlocked position
+  /// for its share of that TAO. Compare minAmount with the expected payout before calling.
+  function redeemTao(uint256 minAmount) external nonReentrant {
+    _requireUnlocked();
+    if (!_custodyLost(balance())) revert CustodyIntact();
+    uint256 amount = surplusTao() * shares[msg.sender] / totalShares;
+    amount -= amount % settlementUnit;
+    if (amount == 0 || amount < minAmount) revert BelowMinimum(amount);
+    _burnPosition();
+    emit TaoRedeemed(msg.sender, amount);
+    (bool success, ) = msg.sender.call{ value: amount }("");
+    if (!success) revert NativeTransferFailed();
+  }
+
+  /// @notice Native currency held beyond the accrued protocol fees.
+  function surplusTao() public view returns (uint256) {
+    return address(this).balance - accruedProtocolFees;
+  }
+
+  /// @notice Send surplus TAO to the treasury. Operators have first claim while any shares exist.
+  function sweepSurplus() external nonReentrant onlyRole(DEFAULT_ADMIN_ROLE) {
+    if (totalShares != 0) revert SharesOutstanding();
+    uint256 amount = surplusTao();
+    amount -= amount % settlementUnit;
+    if (amount == 0) revert NoFeesToClaim();
+    address payable treasury = feeTreasury;
+    emit SurplusSwept(treasury, amount);
+    (bool success, ) = treasury.call{ value: amount }("");
+    if (!success) revert TreasuryTransferFailed();
+  }
+
+  function _requireUnlocked() private view {
+    if (unlockAt[msg.sender] == 0 || block.timestamp < unlockAt[msg.sender] || frozen[msg.sender] != 0) revert ExitLocked();
+  }
+
+  /// @dev Scales expected custody with the burned shares. A normal exit then replaces it with the real balance.
+  function _burnPosition() private {
+    uint256 units = shares[msg.sender];
+    recordedCustody -= recordedCustody * units / totalShares;
+    totalShares -= units;
+    delete shares[msg.sender];
+    delete unlockAt[msg.sender];
   }
 }

@@ -9,10 +9,12 @@ const feeManagerAbi = parseAbi([
   "function hasRole(bytes32,address) view returns (bool)",
   "function withdrawalFeeBps() view returns (uint16)",
   "function pendingWithdrawalFeeUpdate() view returns (uint16 feeBps, uint64 executeAfter)",
+  "function EXECUTION_WINDOW() view returns (uint64)",
   "function scheduleWithdrawalFeeUpdate(uint16 feeBps)",
   "function executeWithdrawalFeeUpdate()",
   "function cancelWithdrawalFeeUpdate()",
   "error FeeUpdateNotReady(uint64 executeAfter)",
+  "error FeeUpdateExpired(uint64 expiredAt)",
   "event WithdrawalFeeUpdateScheduled(uint16 feeBps, uint64 executeAfter)",
   "event WithdrawalFeeUpdateCancelled(uint16 feeBps, uint64 executeAfter)",
   "event WithdrawalFeeUpdated(uint16 previousFeeBps, uint16 newFeeBps)",
@@ -64,6 +66,12 @@ export default async function updateWithdrawalFee({ operation }: { operation: st
       console.log(`${networkName} fee manager ${feeManager.address} currently charges ${currentFee} bps`);
       if (executeAfter !== 0n) {
         console.log(`Scheduled ${pendingFee} bps, executable at or after ${formatTime(executeAfter)}`);
+        // Managers deployed before the execution window was added have no expiry.
+        const window = await publicClient.readContract({ ...feeManager, functionName: "EXECUTION_WINDOW" })
+          .catch(() => undefined);
+        if (window !== undefined) {
+          console.log(`Expires at ${formatTime(executeAfter + window)}. Cancel an expired update before scheduling again`);
+        }
       } else if (operation === "status") {
         console.log("No pending fee update");
       }

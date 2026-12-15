@@ -1,0 +1,10 @@
+{
+  "ConfluxiaTestnet#ConfluxiaRelayerManager": "0x03eF07C69250C590B3660dF2F1519b402E261D99",
+  "ConfluxiaTestnet#MiMCSponge": "0x3D5e1fd3fe16349BF132047B25AE799967CcE1fC",
+  "ConfluxiaVerifier#VerifierV2": "0xc17bE65fff60c8A5Dd9631DeEA08eDC5Fa05F2C6",
+  "ConfluxiaTestnet#TAOConfluxia_0_1": "0x79537156Eb01363aa58133b02b0BAE124D2F1F4d",
+  "ConfluxiaTestnet#TAOConfluxia_1": "0x49A9059a763d99F513805379E8CDD1a29120909F",
+  "ConfluxiaTestnet#TAOConfluxia_10": "0xA88991491e5e92C3616a6619fd0734460aa86fd9",
+  "ConfluxiaTestnet#TAOConfluxia_100": "0xf96AB5c6b627E351b637C7b46FEc693a55AB977B",
+  "ConfluxiaTestnet#TAOConfluxia_1000": "0xF20e8d6607872889b32c3C8ac31a846A48B31a59"
+}

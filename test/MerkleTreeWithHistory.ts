@@ -167,10 +167,11 @@ describe("MerkleTreeWithHistory", () => {
     assert.equal(await tree.read.getLastRoot(), initialRoot);
   });
 
-  test("retains exactly 30 roots and overwrites the oldest slots after wraparound", async () => {
-    const { tree } = await networkHelpers.loadFixture(deployTree);
+  test("retains exactly 100 roots and overwrites the oldest slots after wraparound", async () => {
+    const { hasher } = await networkHelpers.loadFixture(deployTree);
+    const tree = await viem.deployContract("MerkleTreeWithHistoryMock", [7, hasher.address]);
     const historySize = await tree.read.ROOT_HISTORY_SIZE();
-    assert.equal(historySize, 30);
+    assert.equal(historySize, 100);
     assert.equal(await tree.read.isKnownRoot([zeroHash]), false);
     assert.equal(await tree.read.isKnownRoot([word(maxUint256)]), false);
     const roots = [await tree.read.getLastRoot()];

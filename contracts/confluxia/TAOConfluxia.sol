@@ -8,9 +8,12 @@ import {ConfluxiaRelayerManager} from "./ConfluxiaRelayerManager.sol";
 
 contract TAOConfluxia is Confluxia {
   ConfluxiaRelayerManager public immutable feeManager;
+  // Smallest amount that the chain settles natively. Smaller fractions would be lost in transfers.
+  uint256 private immutable settlementUnit;
 
   error InvalidFeeManager();
   error CombinedFeesExceedDenomination();
+  error InvalidPrecision(uint256 amount);
 
   constructor(
     IVerifier _verifier,
@@ -26,6 +29,13 @@ contract TAOConfluxia is Confluxia {
     if (!quotesFees || quote.length != 32) revert InvalidFeeManager();
     try _feeManager.WITHDRAWAL_FEE_DELAY() returns (uint64 delay) {
       if (delay < 1 days) revert InvalidFeeManager();
+    } catch {
+      revert InvalidFeeManager();
+    }
+    try _feeManager.settlementUnit() returns (uint256 unit) {
+      if (unit == 0) revert InvalidFeeManager();
+      if (_denomination % unit != 0) revert InvalidPrecision(_denomination);
+      settlementUnit = unit;
     } catch {
       revert InvalidFeeManager();
     }
@@ -50,6 +60,8 @@ contract TAOConfluxia is Confluxia {
     // sanity checks
     require(msg.value == 0, "Native withdrawals must not send value");
     require(_refund == 0, "Native withdrawals do not support refunds");
+
+    if (_fee % settlementUnit != 0) revert InvalidPrecision(_fee);
 
     uint256 amountAfterRelayer = denomination - _fee;
     uint256 protocolFee = feeManager.protocolFee(denomination);

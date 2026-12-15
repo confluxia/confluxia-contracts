@@ -17,7 +17,7 @@ async function deployPool() {
   const hasher = await viem.deployContract("MockFieldHasher");
   const verifier = await viem.deployContract("MockInputVerifier");
   const [deployer, recipientWallet, relayerWallet] = await viem.getWalletClients();
-  const feeManager = await viem.deployContract("ConfluxiaRelayerManager", [deployer.account.address, relayerWallet.account.address, word(727n), zeroAddress]);
+  const feeManager = await viem.deployContract("ConfluxiaRelayerManager", [deployer.account.address, relayerWallet.account.address, 727, word(727n), zeroAddress]);
   const pool = await viem.deployContract("TAOConfluxia", [
     verifier.address, hasher.address, denomination, treeHeight, feeManager.address,
   ]);
@@ -89,6 +89,17 @@ describe("TAOConfluxia deposits", () => {
         args: [invalidVerifier, hasher.address, denomination, treeHeight, feeManager.address],
       });
       await viem.assertions.revertWithCustomError(publicClient.call({ data }), pool, "InvalidVerifier");
+    }
+  });
+
+  test("rejects a hasher address without deployed code", async () => {
+    const { pool, verifier, feeManager, recipient } = await networkHelpers.loadFixture(deployPool);
+    const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
+    for (const invalidHasher of [zeroAddress, recipient]) {
+      const data = encodeDeployData({
+        abi: pool.abi, bytecode, args: [verifier.address, invalidHasher, denomination, treeHeight, feeManager.address],
+      });
+      await viem.assertions.revertWithCustomError(publicClient.call({ data }), pool, "InvalidHasher");
     }
   });
 
@@ -198,12 +209,15 @@ describe("TAOConfluxia withdrawals", () => {
     ]);
   });
 
-  // Characterize destination validation separately from the real verifier tests.
-  test("currently accepts a proof bound to a zero recipient and spends the note", async () => {
-    const { pool, root } = await networkHelpers.loadFixture(fundPool);
-    await pool.write.withdraw(withdrawalArgs(root, firstNullifier, zeroAddress, zeroAddress));
+  test("rejects a zero recipient and a fee for a zero relayer without spending the note", async () => {
+    const { pool, root, recipient } = await networkHelpers.loadFixture(fundPool);
+    await viem.assertions.revertWithCustomError(
+      pool.write.withdraw(withdrawalArgs(root, firstNullifier, zeroAddress, zeroAddress)), pool, "InvalidRecipient");
+    await viem.assertions.revertWithCustomError(
+      pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, zeroAddress, 1n)), pool, "InvalidRelayer");
+    assert.equal(await pool.read.isSpent([firstNullifier]), false);
+    await pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, zeroAddress));
     assert.equal(await pool.read.isSpent([firstNullifier]), true);
-    assert.equal(await publicClient.getBalance({ address: pool.address }), 0n);
   });
 
   for (const fee of [0n, 1n, denomination]) {

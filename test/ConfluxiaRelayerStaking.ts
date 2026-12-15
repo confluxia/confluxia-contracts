@@ -12,7 +12,7 @@ const day = 86400n;
 
 async function fixture() {
   const [admin, freezer, alice, bob, treasury] = (await viem.getWalletClients()).map(w => w.account);
-  const m = await viem.deployContract("ConfluxiaRelayerManager", [admin.address, treasury.address, word(727n), freezer.address]);
+  const m = await viem.deployContract("ConfluxiaRelayerManager", [admin.address, treasury.address, 727, word(727n), freezer.address]);
   const { deployedBytecode } = await artifacts.readArtifact("RelayPrecompiles");
   for (const address of ["0x805", "0x808", "0x80c"] as const) {
     await helpers.setCode(pad(address, { size: 20 }), deployedBytecode);
@@ -27,10 +27,11 @@ describe("ConfluxiaRelayerManager staking", () => {
   test("rejects invalid delegation and overlapping roles at deployment", async () => {
     const { m, admin, treasury } = await helpers.loadFixture(fixture);
     const { bytecode } = await artifacts.readArtifact("ConfluxiaRelayerManager");
-    for (const [delegate, signer, reason] of [
-      [zeroHash, zeroAddress, "InvalidDelegate"], [word(727n), admin.address, "ConflictingRoles"],
+    for (const [netuid, delegate, signer, reason] of [
+      [727, zeroHash, zeroAddress, "InvalidDelegate"], [0, word(727n), zeroAddress, "InvalidDelegate"],
+      [727, word(727n), admin.address, "ConflictingRoles"],
     ] as const) {
-      const data = encodeDeployData({ abi: m.abi, bytecode, args: [admin.address, treasury.address, delegate, signer] });
+      const data = encodeDeployData({ abi: m.abi, bytecode, args: [admin.address, treasury.address, netuid, delegate, signer] });
       await rejects(client.call({ account: admin, data }), m, reason);
     }
   });
@@ -72,6 +73,10 @@ describe("ConfluxiaRelayerManager staking", () => {
     const second = await m.read.unlockAt([bob.address]);
     assert.equal(second, (await client.getBlock()).timestamp + 3600n);
     await m.write.setExitDelay([365n * day]);
+    assert.equal(await m.read.exitDelay(), 3600n);
+    const [pendingDelay, effectiveAt] = await m.read.pendingExitDelay();
+    assert.equal(pendingDelay, 365n * day);
+    assert.equal(effectiveAt, (await client.getBlock()).timestamp + day);
     assert.equal(await m.read.unlockAt([alice.address]), first);
     assert.equal(await m.read.unlockAt([bob.address]), second);
     assert.equal(await m.read.WITHDRAWAL_FEE_DELAY(), day);
@@ -123,7 +128,7 @@ describe("ConfluxiaRelayerManager staking", () => {
     await stake.write.setCustody([150n]);
     assert.equal(await m.read.alpha([bob.address]), 50n);
     await stake.write.setCustody([0n]);
-    await rejects(m.write.stake([101n, 1n]), m, "InvalidStakeTransfer");
+    await rejects(m.write.stake([101n, 1n]), m, "CustodyLost");
   });
 
   test("preserves shares and the original deadline on failed and no-op transfers", async () => {
@@ -141,7 +146,7 @@ describe("ConfluxiaRelayerManager staking", () => {
     assert.equal(await m.read.balance(), 0n);
   });
 
-  test("uses the lowest SN727 valuation and disables capacity on freeze or exit", async () => {
+  test("uses the lowest alpha valuation and disables capacity on freeze or exit", async () => {
     const { m, alice, prices, freezer } = await helpers.loadFixture(fixture);
     const capacity = () => m.read.capacity([alice.address]);
     assert.equal(await capacity(), 0n);
@@ -180,19 +185,47 @@ describe("ConfluxiaRelayerManager staking", () => {
     assert.equal(await m.read.withdrawalFeeBps(), 5);
   });
 
-  test("rejects SN727 stake outside testnet even if the manager accepts fees", async () => {
-    const local = await network.create({ network: "default", override: { chainId: 964 } });
-    const [admin, treasury] = await local.viem.getWalletClients();
-    const m = await local.viem.deployContract("ConfluxiaRelayerManager", [
-      admin.account.address, treasury.account.address, word(727n), zeroAddress,
-    ]);
-    await local.viem.assertions.revertWithCustomError(m.write.stake([1n, 1n]), m, "WrongNetwork");
+  test("disables staking on a fee-only manager", async () => {
+    const { admin, treasury } = await helpers.loadFixture(fixture);
+    const m = await viem.deployContract("ConfluxiaRelayerManager", [admin.address, treasury.address, 0, zeroHash, zeroAddress]);
+    assert.equal(await m.read.NETUID(), 0);
+    await rejects(m.write.stake([1n, 1n]), m, "StakingDisabled");
+    await rejects(m.write.scheduleDelegateUpdate([word(1n)]), m, "StakingDisabled");
+    await m.write.accrueProtocolFee({ value: unit });
+    await m.write.claimProtocolFees();
     assert.equal(await m.read.getRoleMemberCount([await m.read.FREEZER_ROLE()]), 0n);
   });
+
+  for (const [chainId, netuid] of [[945, 42], [964, 65_535]]) {
+    test(`stakes, values and exits on netuid ${netuid} of chain ${chainId}`, async () => {
+      const local = await network.create({ network: "default", override: { chainId } });
+      const [admin, treasury, operator] = (await local.viem.getWalletClients()).map(w => w.account);
+      const m = await local.viem.deployContract("ConfluxiaRelayerManager", [
+        admin.address, treasury.address, netuid, word(727n), zeroAddress,
+      ]);
+      const { deployedBytecode } = await artifacts.readArtifact("RelayPrecompiles");
+      for (const address of ["0x805", "0x808", "0x80c"] as const) {
+        const target = pad(address, { size: 20 });
+        await local.networkHelpers.setCode(target, deployedBytecode);
+        // The mock rejects calls for any other subnet.
+        await (await local.viem.getContractAt("RelayPrecompiles", target)).write.setSubnet([BigInt(netuid)]);
+      }
+      const prices = await local.viem.getContractAt("RelayPrecompiles", pad("0x808", { size: 20 }));
+      await prices.write.prices([unit * unit, unit * unit, unit]);
+      assert.equal(await m.read.NETUID(), netuid);
+      await m.write.stake([unit, 1n], { account: operator });
+      assert.equal(await m.read.capacity([operator.address]), unit * unit);
+      await m.write.requestExit({ account: operator });
+      await local.networkHelpers.time.increase(7n * day);
+      await m.write.exit({ account: operator });
+      assert.equal(await m.read.balance(), 0n);
+    });
+  }
+
   test("rolls back excess credit without changing another operator's position", async () => {
     const { m, alice, bob, stake } = await helpers.loadFixture(fixture);
     await m.write.stake([100n, 1n], { account: alice });
-    await stake.write.setExtra([1n]);
+    await stake.write.setExtra([3n]);
     await rejects(m.write.stake([10n, 0n], { account: bob }), m, "InvalidStakeTransfer");
     assert.equal(await m.read.balance(), 100n);
     assert.equal(await m.read.alpha([alice.address]), 100n);
@@ -300,5 +333,188 @@ describe("ConfluxiaRelayerManager staking", () => {
     await stake.write.configure([0n, false, false]);
     await m.write.exit({ account: alice });
     assert.equal(await m.read.totalShares(), 0n);
+  });
+
+  test("applies an exit delay increase only after a day and lets a later call cancel it", async () => {
+    const { m, alice } = await helpers.loadFixture(fixture);
+    await m.write.stake([100n, 1n], { account: alice });
+    await m.write.setExitDelay([30n * day]);
+    const [, first] = await m.read.pendingExitDelay();
+    await helpers.time.increaseTo(first - 1n);
+    assert.equal(await m.read.exitDelay(), 7n * day);
+    await helpers.time.increaseTo(first);
+    assert.equal(await m.read.exitDelay(), 30n * day);
+    await m.write.setExitDelay([40n * day]);
+    await m.write.setExitDelay([30n * day]);
+    await helpers.time.increase(2n * day);
+    assert.equal(await m.read.exitDelay(), 30n * day);
+    await m.write.requestExit({ account: alice });
+    assert.equal(await m.read.unlockAt([alice.address]), (await client.getBlock()).timestamp + 30n * day);
+  });
+
+  test("tolerates rounding on deposits and exits without overcrediting", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    await m.write.stake([1000n, 1n], { account: alice });
+    await stake.write.setExtra([2n]);
+    await m.write.stake([1000n, 1n], { account: bob });
+    assert.equal(await m.read.shares([bob.address]), 1000n * unit);
+    for (const account of [alice, bob]) await m.write.requestExit({ account });
+    await helpers.time.increase(7n * day);
+    await stake.write.setExitDust([3n]);
+    await rejects(m.write.exit({ account: alice }), m, "InvalidStakeTransfer");
+    await stake.write.setExitDust([1n]);
+    await m.write.exit({ account: alice });
+    await m.write.exit({ account: bob });
+    assert.equal(await m.read.totalShares(), 0n);
+    assert.equal(await m.read.recordedCustody(), 0n);
+  });
+
+  test("follows a swapped delegate hotkey and pauses staking and exits meanwhile", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    const next = word(999n);
+    await m.write.stake([1000n, 1n], { account: alice });
+    await m.write.requestExit({ account: alice });
+    await helpers.time.increase(7n * day);
+    await rejects(m.write.scheduleDelegateUpdate([next], { account: bob }), m, "AccessControlUnauthorizedAccount");
+    for (const invalid of [zeroHash, word(727n)]) {
+      await rejects(m.write.scheduleDelegateUpdate([invalid]), m, "InvalidDelegate");
+    }
+    await rejects(m.write.executeDelegateUpdate(), m, "NoScheduledUpdate");
+    await m.write.scheduleDelegateUpdate([next]);
+    await rejects(m.write.scheduleDelegateUpdate([next]), m, "UpdateAlreadyScheduled");
+    await rejects(m.write.executeDelegateUpdate(), m, "UpdateNotReady");
+    await helpers.time.increase(day);
+    // The stake is still under the original hotkey, so the manager must not switch.
+    await rejects(m.write.executeDelegateUpdate(), m, "CustodyLost");
+    await stake.write.swapHotkey([next]);
+    await rejects(m.write.stake([1n, 0n], { account: bob }), m, "CustodyLost");
+    await rejects(m.write.exit({ account: alice }), m, "CustodyLost");
+    await m.write.executeDelegateUpdate({ account: bob });
+    assert.equal(await m.read.delegate(), next);
+    assert.equal(await m.read.alpha([alice.address]), 1000n);
+    await m.write.exit({ account: alice });
+    assert.equal(await stake.read.custody(), 0n);
+  });
+
+  test("expires and cancels delegate updates", async () => {
+    const { m } = await helpers.loadFixture(fixture);
+    await rejects(m.write.cancelDelegateUpdate(), m, "NoScheduledUpdate");
+    await m.write.scheduleDelegateUpdate([word(999n)]);
+    await helpers.time.increase(8n * day);
+    await rejects(m.write.executeDelegateUpdate(), m, "UpdateExpired");
+    await m.write.cancelDelegateUpdate();
+    assert.deepEqual(await m.read.pendingDelegateUpdate(), [zeroHash, 0n]);
+  });
+
+  test("keeps staking closed after a partial loss while allowing exits with an accepted minimum", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    for (const account of [alice, bob]) {
+      await m.write.stake([1000n, 1n], { account });
+      await m.write.requestExit({ account });
+    }
+    await helpers.time.increase(7n * day);
+    await stake.write.setCustody([100n]);
+    await rejects(m.write.exit({ account: alice }), m, "CustodyLost");
+    await rejects(m.write.exitWithMinimum([51n], { account: alice }), m, "BelowMinimum");
+    await m.write.exitWithMinimum([50n], { account: alice });
+    assert.equal(await m.read.recordedCustody(), 1000n);
+    await rejects(m.write.stake([1000n, 1n], { account: alice }), m, "CustodyLost");
+    await m.write.exitWithMinimum([50n], { account: bob });
+    await m.write.stake([1000n, 1n], { account: alice });
+    assert.equal(await m.read.alpha([alice.address]), 1000n);
+  });
+
+  test("shares TAO from a dissolved subnet between unlocked operators and leaves fees alone", async () => {
+    const { m, stake, alice, bob, treasury, freezer } = await helpers.loadFixture(fixture);
+    await m.write.stake([3000n, 1n], { account: alice });
+    await m.write.stake([1000n, 1n], { account: bob });
+    await m.write.accrueProtocolFee({ value: unit });
+    await helpers.setBalance(m.address, 401n * unit + 7n);
+    await rejects(m.write.redeemTao([0n], { account: alice }), m, "ExitLocked");
+    for (const account of [alice, bob]) await m.write.requestExit({ account });
+    await helpers.time.increase(7n * day);
+    await rejects(m.write.redeemTao([0n], { account: alice }), m, "CustodyIntact");
+    await rejects(m.write.sweepSurplus(), m, "SharesOutstanding");
+    await stake.write.setCustody([0n]);
+    await m.write.freeze([bob.address, word(1n)], { account: freezer });
+    await rejects(m.write.redeemTao([0n], { account: bob }), m, "ExitLocked");
+    await m.write.resolve([bob.address, word(1n)]);
+    await rejects(m.write.redeemTao([301n * unit], { account: alice }), m, "BelowMinimum");
+    const first = await m.write.redeemTao([300n * unit], { account: alice });
+    await viem.assertions.balancesHaveChanged(first, [{ address: alice.address, amount: 300n * unit }]);
+    const second = await m.write.redeemTao([100n * unit], { account: bob });
+    await viem.assertions.balancesHaveChanged(second, [{ address: bob.address, amount: 100n * unit }]);
+    const claim = await m.write.claimProtocolFees();
+    await viem.assertions.balancesHaveChanged(claim, [{ address: treasury.address, amount: unit }]);
+    assert.equal(await m.read.totalShares(), 0n);
+  });
+
+  test("releases an unresolved freeze after 30 days and leaves time for a full exit", async () => {
+    const { m, alice, bob, freezer } = await helpers.loadFixture(fixture);
+    await m.write.stake([100n, 1n], { account: alice });
+    await rejects(m.write.releaseExpiredFreeze([alice.address]), m, "InvalidPosition");
+    await m.write.freeze([alice.address, word(1n)], { account: freezer });
+    const expiry = await m.read.frozenAt([alice.address]) + 30n * day;
+    await helpers.time.setNextBlockTimestamp(expiry - 1n);
+    await rejects(m.write.releaseExpiredFreeze([alice.address], { account: bob }), m, "FreezeNotExpired");
+    await helpers.time.setNextBlockTimestamp(expiry);
+    await m.write.releaseExpiredFreeze([alice.address], { account: bob });
+    await m.write.requestExit({ account: alice });
+    await helpers.time.increaseTo(await m.read.unlockAt([alice.address]));
+    await rejects(m.write.freeze([alice.address, word(2n)], { account: freezer }), m, "FreezeBlocked");
+    await m.write.exit({ account: alice });
+    assert.equal(await m.read.shares([alice.address]), 0n);
+  });
+
+  test("requires the operator's approval for the staked amount", async () => {
+    const { m, stake, alice } = await helpers.loadFixture(fixture);
+    await stake.write.requireAllowance();
+    await rejects(m.write.stake([100n, 1n], { account: alice }), m, "InvalidStakeTransfer");
+    await stake.write.approve([m.address, 727n, 100n], { account: alice });
+    await m.write.stake([100n, 1n], { account: alice });
+    await rejects(m.write.stake([1n, 0n], { account: alice }), m, "InvalidStakeTransfer");
+  });
+
+  test("keeps shares, claims and custody consistent through random operation sequences", async () => {
+    for (let seed = 1; seed <= 5; seed++) {
+      const { m, stake, alice, bob, treasury } = await helpers.loadFixture(fixture);
+      const accounts = [alice, bob, treasury];
+      const paidIn = new Map(accounts.map(a => [a.address, 0n]));
+      let state = seed;
+      const random = (n: number) => (state = (state * 48271) % 2147483647) % n;
+      for (let step = 0; step < 40; step++) {
+        const account = accounts[random(3)];
+        const context = `seed ${seed}, step ${step}`;
+        const [held, unlock] = [await m.read.shares([account.address]), await m.read.unlockAt([account.address])];
+        const action = random(4);
+        if (action === 0 && unlock === 0n) {
+          const amount = BigInt(1_000 + random(1_000_000));
+          await stake.write.setExtra([BigInt(random(3))]);
+          await m.write.stake([amount, 1n], { account });
+          paidIn.set(account.address, paidIn.get(account.address)! + amount);
+        } else if (action === 1) {
+          if (await m.read.totalShares() > 0n) {
+            await stake.write.setCustody([(await stake.read.custody() as bigint) + BigInt(random(10_000))]);
+          }
+        } else if (action === 2 && held > 0n && unlock === 0n) {
+          await m.write.requestExit({ account });
+        } else if (action === 3 && unlock > 0n) {
+          await helpers.time.increase(7n * day);
+          await stake.write.setExitDust([BigInt(random(3))]);
+          const before = await stake.read.custody() as bigint;
+          await m.write.exit({ account });
+          const received = before - (await stake.read.custody() as bigint);
+          // Without losses, an operator gets back the deposit apart from rounding of a few rao per operation.
+          assert.ok(received + 100n >= paidIn.get(account.address)!, context);
+          paidIn.set(account.address, 0n);
+        }
+        const custody = await stake.read.custody() as bigint;
+        const units = await Promise.all(accounts.map(a => m.read.shares([a.address])));
+        const claims = await Promise.all(accounts.map(a => m.read.alpha([a.address])));
+        assert.equal(units.reduce((a, b) => a + b), await m.read.totalShares(), context);
+        assert.ok(claims.reduce((a, b) => a + b) <= custody, context);
+        assert.ok(await m.read.recordedCustody() <= custody, context);
+      }
+    }
   });
 });

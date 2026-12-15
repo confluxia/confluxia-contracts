@@ -23,6 +23,9 @@ abstract contract Confluxia is MerkleTreeWithHistory, ReentrancyGuard {
 
   error InvalidMerkleTreeHeight(uint32 height);
   error InvalidVerifier();
+  error InvalidHasher();
+  error InvalidRecipient();
+  error InvalidRelayer();
 
   event Deposit(bytes32 indexed commitment, uint32 leafIndex, uint256 timestamp);
   event Withdrawal(address to, bytes32 nullifierHash, address indexed relayer, uint256 fee);
@@ -43,6 +46,7 @@ abstract contract Confluxia is MerkleTreeWithHistory, ReentrancyGuard {
     require(_denomination > 0, "denomination should be greater than 0");
     if (_merkleTreeHeight != WITHDRAWAL_TREE_HEIGHT) revert InvalidMerkleTreeHeight(_merkleTreeHeight);
     if (address(_verifier).code.length == 0) revert InvalidVerifier();
+    if (address(_hasher).code.length == 0) revert InvalidHasher();
     verifier = _verifier;
     denomination = _denomination;
   }
@@ -81,6 +85,8 @@ abstract contract Confluxia is MerkleTreeWithHistory, ReentrancyGuard {
     uint256 _fee,
     uint256 _refund
   ) external payable nonReentrant {
+    if (_recipient == address(0)) revert InvalidRecipient();
+    if (_fee != 0 && _relayer == address(0)) revert InvalidRelayer();
     require(_fee <= denomination, "Fee exceeds transfer value");
     require(!nullifierHashes[_nullifierHash], "The note has been already spent");
     require(isKnownRoot(_root), "Cannot find your merkle root"); // Make sure to use a recent one

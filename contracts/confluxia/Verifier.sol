@@ -28,24 +28,51 @@ library Pairing {
   }
 
   /*
+   * @return The BN254 addition precompile. Bittensor uses 0x06 for runtime dispatch and puts addition
+   *         at 0x09. Each candidate must compute G + G correctly, so that a pool keeps working
+   *         if the chain later moves addition to the standard Ethereum address.
+   */
+  function addPrecompile() internal view returns (uint256) {
+    bool isBittensor = block.chainid == 964 || block.chainid == 945;
+    (uint256 preferred, uint256 alternative) = isBittensor ? (9, 6) : (6, 9);
+    if (addsPoints(preferred)) return preferred;
+    require(addsPoints(alternative), "pairing-add-unavailable");
+    return alternative;
+  }
+
+  function addsPoints(uint256 precompile) private view returns (bool) {
+    uint256[4] memory input = [uint256(1), 2, 1, 2];
+    uint256[2] memory r;
+    bool success;
+    // The gas cap bounds the cost of a precompile that consumes everything on malformed input.
+    // solium-disable-next-line security/no-inline-assembly
+    assembly {
+      success := staticcall(20000, precompile, input, 0x80, r, 0x40)
+      success := and(success, eq(returndatasize(), 0x40))
+    }
+    return success &&
+      r[0] == 1368015179489954701390400359078579693043519447331113978918064868415326638035 &&
+      r[1] == 9918110051302171585080402603319702774565515993150576347155970296011118125764;
+  }
+
+  /*
    * @return r the sum of two points of G1
    */
   function plus(
     G1Point memory p1,
-    G1Point memory p2
+    G1Point memory p2,
+    uint256 precompile
   ) internal view returns (G1Point memory r) {
     uint256[4] memory input;
     input[0] = p1.X;
     input[1] = p1.Y;
     input[2] = p2.X;
     input[3] = p2.Y;
-    // Bittensor uses 0x06 for runtime dispatch and puts BN254 addition at 0x09.
-    uint256 addPrecompile = (block.chainid == 964 || block.chainid == 945) ? 0x09 : 0x06;
     bool success;
 
     // solium-disable-next-line security/no-inline-assembly
     assembly {
-      success := staticcall(sub(gas(), 2000), addPrecompile, input, 0x80, r, 0x40)
+      success := staticcall(sub(gas(), 2000), precompile, input, 0x80, r, 0x40)
       success := and(success, eq(returndatasize(), 0x40))
       // Use "invalid" to make gas estimation work.
       switch success case 0 { invalid() }
@@ -185,12 +212,13 @@ contract Verifier {
 
     // Compute the linear combination vk_x
     Pairing.G1Point memory vk_x = Pairing.G1Point(0, 0);
-    vk_x = Pairing.plus(vk_x, vk.IC[0]);
+    uint256 addPrecompile = Pairing.addPrecompile();
+    vk_x = Pairing.plus(vk_x, vk.IC[0], addPrecompile);
 
     // Make sure that every input is less than the snark scalar field
     for (uint256 i = 0; i < input.length; i++) {
       require(input[i] < SNARK_SCALAR_FIELD, "verifier-gte-snark-scalar-field");
-      vk_x = Pairing.plus(vk_x, Pairing.scalar_mul(vk.IC[i + 1], input[i]));
+      vk_x = Pairing.plus(vk_x, Pairing.scalar_mul(vk.IC[i + 1], input[i]), addPrecompile);
     }
 
     return Pairing.pairing(

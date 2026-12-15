@@ -23,15 +23,23 @@ For a local JSON-RPC deployment, start `yarn node:local` in one terminal and run
 
 ## ConfluxiaRelayerManager
 
-Deploy one `ConfluxiaRelayerManager` per network with constructor arguments `(admin, treasury, delegate, freezer)`. Pass that contract's address as the last constructor argument to each `TAOConfluxia` denomination pool. Each denomination pool holds its own deposits and Merkle history. The connected pools share the fee rate and treasury.
+Deploy one `ConfluxiaRelayerManager` per network with constructor arguments `(admin, treasury, netuid, delegate, freezer)`. Pass that contract's address as the last constructor argument to each `TAOConfluxia` denomination pool. Each denomination pool holds its own deposits and Merkle history. The connected pools share the fee rate and treasury.
 
 Wallet-to-miner selections belong in access-controlled application storage off-chain. Use aggregate statistics when miners need reporting without users' wallet addresses. Links published by earlier deployments remain visible in chain history.
 
-The fee starts at zero. An admin can schedule one withdrawal fee change at a time using `scheduleWithdrawalFeeUpdate`, with a rate from `0` through `10` basis points (0% through 0.1%). Anyone can read the scheduled rate and earliest execution time through `pendingWithdrawalFeeUpdate()` or the `WithdrawalFeeUpdateScheduled` event. The active rate changes when anyone calls `executeWithdrawalFeeUpdate()` at least 24 hours after scheduling. An admin can cancel a scheduled change, and a replacement starts a fresh 24-hour notice period.
+The fee starts at zero. An admin can schedule one withdrawal fee change at a time using `scheduleWithdrawalFeeUpdate`, with a rate from `0` through `10` basis points (0% through 0.1%). Anyone can read the scheduled rate and earliest execution time through `pendingWithdrawalFeeUpdate()` or the `WithdrawalFeeUpdateScheduled` event. The active rate changes when anyone calls `executeWithdrawalFeeUpdate()` at least 24 hours after scheduling. The change expires seven days after it becomes executable and must then be cancelled. An admin can cancel a scheduled change, and a replacement starts a fresh 24-hour notice period.
 
-OpenZeppelin `AccessControlEnumerable` provides `DEFAULT_ADMIN_ROLE` and `FREEZER_ROLE`. Admins control fee scheduling, treasury changes, exit delays, dispute resolution and role membership. Freezers can freeze existing positions with unique evidence. A single account cannot hold both roles. Grant a replacement admin before revoking or renouncing the last admin. A zero initial freezer leaves that role unassigned.
+OpenZeppelin `AccessControlEnumerable` provides `DEFAULT_ADMIN_ROLE` and `FREEZER_ROLE`. Admins control fee scheduling, treasury changes, delegate updates, exit delays, dispute resolution and role membership. Freezers can freeze existing positions with unique evidence. A single account cannot hold both roles. Grant a replacement admin before revoking or renouncing the last admin. A zero initial freezer leaves that role unassigned.
 
-On testnet chain 945, miners stake existing SN727 alpha delegated to the configured hotkey. Shares track actual custody changes. A full exit request immediately removes capacity. The initial exit delay is seven days. Admins can call `setExitDelay(uint64)` with 3,600 through 31,536,000 seconds. Each request stores its unlock timestamp. Subsequent changes only affect new exits. A frozen position cannot exit until an admin resolves the case. The one-day fee notice period is independent.
+Miners stake existing alpha of the configured subnet, delegated to the configured hotkey. `NETUID()` returns the subnet, which is fixed at deployment because shares are claims on its alpha. With a zero netuid and delegate the manager only handles fees and `stake` reverts with `StakingDisabled`. Shares track actual custody changes. A full exit request immediately removes capacity. The initial exit delay is seven days. Admins can call `setExitDelay(uint64)` with 3,600 through 31,536,000 seconds. Decreases apply immediately. Increases apply after one day, and `pendingExitDelay()` shows them. Each request stores its unlock timestamp. Subsequent changes only affect new exits. A frozen position cannot exit until an admin resolves the case. After 30 days anyone can call `releaseExpiredFreeze(operator)`, which also blocks new freezes of that operator for the exit delay plus one day.
+
+Deposits and exits tolerate settlement differences of up to 2 rao. The manager records the alpha it expects to hold. If the balance falls below that, `stake` and `exit` revert with `CustodyLost`:
+
+- **The delegate's owner swapped the hotkey.** An admin calls `scheduleDelegateUpdate(newHotkey)`. After one day, and for seven days, anyone can call `executeDelegateUpdate()`. It only succeeds if the expected alpha is already held under the new hotkey. It does not move stake.
+- **The subnet was dissolved and its alpha became TAO.** Operators whose exit delay has passed call `redeemTao(minAmount)` to exchange their position for a share of the TAO.
+- **Alpha was genuinely lost.** Operators can accept a smaller payout with `exitWithMinimum(minAlpha)`. Staking stays closed until the affected positions have exited.
+
+Call `redeemTao` and `exitWithMinimum` only after confirming the cause. Both burn the whole position, so doing this during a hotkey swap gives it up. An admin can send untracked TAO to the treasury with `sweepSurplus()` only while no shares exist.
 
 `protocolFee(denomination)` quotes the fee in wei at the current rate. On Bittensor mainnet and testnet, the quote rounds down to whole rao (1 rao = 10⁹ EVM wei). The shared contract accepts fee contributions in whole rao on those networks. Each successful withdrawal pays the denomination minus the relayer and protocol fees to the recipient and forwards the protocol fee to the shared contract. Anyone can call `claimProtocolFees()` to send all accrued fees to the treasury configured at the start of the claim, including fees accrued before a treasury change.
 
@@ -55,7 +63,20 @@ Use `fees:bittensor:mainnet` for mainnet. The `status` command is read-only and 
 | `bittensorMainnet` | 964 | `https://lite.chain.opentensor.ai` |
 | `bittensorTestnet` | 945 | `https://test.chain.opentensor.ai` |
 
-Copy `.env.example` to `.env` in the project root if you do not already have one. Fill in the private key for a funded account and the treasury address for the network you want to deploy to. The script deploys separate pools for `0.1`, `1`, `10`, `100`, and `1000` TAO. Each pool uses a 20-level tree and shares the network's verifier, MiMC hasher, and fee manager. A new fee manager starts with a zero withdrawal fee.
+Copy `.env.example` to `contracts/.env` if needed. Use `NAME=value` syntax. Keep private keys out of version control. The stack deploys five pools (0.1, 1, 10, 100 and 1000 TAO) sharing one manager, verifier and MiMC hasher. The admin setting receives the initial admin role. The deployer keeps no role unless it is the admin.
+
+| Full stack setting | Purpose |
+| --- | --- |
+| `BITTENSOR_TESTNET_PRIVATE_KEY` | Funded deployer’s EVM signing key |
+| `CONFLUXIA_TESTNET_ADMIN` | Optional admin address. Defaults to the deployer. |
+| `CONFLUXIA_TESTNET_TREASURY` | EVM address receiving protocol fees |
+| `CONFLUXIA_TESTNET_NETUID` | Subnet whose alpha is staked, currently `727` on testnet |
+| `CONFLUXIA_TESTNET_DELEGATE` | Public hotkey of the shared delegation target on that subnet, encoded as `0x` followed by 64 hex digits |
+| `CONFLUXIA_TESTNET_FREEZER` | Optional separate EVM address granted the freezer role. Leave blank to grant it later. |
+
+Choose a hotkey registered on that subnet that accepts delegation. Operators must already have alpha staked against this same hotkey to transfer it to the manager. The manager uses the key for stake balances, deposits and returns. Never enter a seed or private key here. A wallet name, SS58 string, EVM address or subnet number will not work. Confirm the target before deployment. Later updates only follow stake that has already moved to a new hotkey.
+
+For mainnet the full stack requires `BITTENSOR_MAINNET_PRIVATE_KEY`, `CONFLUXIA_MAINNET_TREASURY` and `CONFLUXIA_MAINNET_ADMIN`. The admin must be a deployed multisig contract, and the script asks for confirmation in the terminal. Store the key with `yarn hardhat keystore set BITTENSOR_MAINNET_PRIVATE_KEY` instead of `.env`. Set `CONFLUXIA_MAINNET_NETUID` and `CONFLUXIA_MAINNET_DELEGATE` to the mainnet subnet and hotkey to enable staking, with an optional `CONFLUXIA_MAINNET_FREEZER`. If both are blank the manager only handles fees. Pools keep their manager permanently, so enabling staking later needs a new manager and new pools. RPC overrides are optional on both networks. Verifier-only deployments do not need any `CONFLUXIA_*` settings.
 
 ### Testnet
 
@@ -69,13 +90,11 @@ yarn deploy:bittensor:testnet:stack
 yarn deploy:bittensor:mainnet:stack
 ```
 
-The stack uses the deployer as the initial admin. Set `CONFLUXIA_TESTNET_DELEGATE` to the 32-byte public key of the delegation target and optionally set `CONFLUXIA_TESTNET_FREEZER` to a separate EVM address. Mainnet uses the corresponding `MAINNET` variables and disables SN727 staking. Git ignores the local `.env` file.
-
-Ignition records addresses in `ignition/deployments/chain-945/` for testnet and `ignition/deployments/chain-964/` for mainnet. Rerun the same command with the same settings to resume an interrupted deployment. A clean journal deploys a new verifier, hasher, manager and pools. Earlier pools keep their original fee contract and their notes must be redeemed at the pool that accepted them. The verifier-only commands `yarn deploy:bittensor:testnet` and `yarn deploy:bittensor:mainnet` use the same journals.
+Ignition records addresses in `ignition/deployments/chain-945/` for testnet and `ignition/deployments/chain-964/` for mainnet. Rerun the same command with the same settings to resume an interrupted deployment. After changing the contracts, move the old `chain-945` directory out of `ignition/deployments/` first, because Ignition will not resume a journal with different bytecode. Commit each deployment directory to keep its record. A clean journal deploys a new verifier, hasher, manager and pools. Earlier pools keep their original fee contract and their notes must be redeemed at the pool that accepted them. The verifier-only commands `yarn deploy:bittensor:testnet` and `yarn deploy:bittensor:mainnet` use the same journals.
 
 The stack script spaces its RPC calls and retries reads after rate limits, transient connection failures, and gateway errors. It uses the server's `Retry-After` delay when provided. If the endpoint remains unreliable, keep the deployment journal and set `BITTENSOR_TESTNET_RPC_URL` or `BITTENSOR_MAINNET_RPC_URL` in `.env` to use another endpoint on the same chain.
 
-The verifier uses Bittensor's BN254 addition precompile at `0x09` on both Bittensor chains. It uses the standard Ethereum address `0x06` on other chains. The stricter verifier requires exactly 256 proof bytes and accepts a pairing only when the precompile returns the 32-byte encoding of `1`. It uses the existing Confluxia v1 proving key and circuit.
+The verifier prefers Bittensor's BN254 addition precompile at `0x09` on both Bittensor chains and the standard Ethereum address `0x06` elsewhere. It checks a known sum first and falls back to the other address if the preferred one fails. The stricter verifier requires exactly 256 proof bytes and accepts a pairing only when the precompile returns the 32-byte encoding of `1`. It uses the existing Confluxia v1 proving key and circuit.
 
 ## Deploy to Sepolia
 
