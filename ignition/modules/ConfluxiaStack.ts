@@ -32,11 +32,12 @@ export function buildConfluxiaStack(moduleId: string) {
     const { verifier } = m.useModule(confluxiaVerifierModule);
     const treasury = m.getParameter<string>("treasury");
     const hasher = m.contract("MiMCSponge", hasherArtifact);
-    const feeManager = m.contract("ConfluxiaFeeManager", [m.getAccount(0), treasury]);
+    const delegate = m.getParameter<string>("delegate");
+    const freezer = m.getParameter<string>("freezer");
+    const feeManager = m.contract("ConfluxiaRelayerManager", [m.getAccount(0), treasury, delegate, freezer]);
 
     const poolEntries = poolDenominationsTao.map((amount) => {
       const denomination = parseEther(amount);
-      // Earlier pools retain their original fee contract.
       const pool = m.contract("TAOConfluxia", [verifier, hasher, denomination, 20, feeManager], {
         id: `TAOConfluxia_${amount.replace(".", "_")}`,
       });

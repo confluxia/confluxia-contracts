@@ -1,3 +1,4 @@
+import { toFunctionSelector } from "viem";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { artifacts, network } from "hardhat";
@@ -16,7 +17,7 @@ async function deployPool() {
   const hasher = await viem.deployContract("MockFieldHasher");
   const verifier = await viem.deployContract("MockInputVerifier");
   const [deployer, recipientWallet, relayerWallet] = await viem.getWalletClients();
-  const feeManager = await viem.deployContract("ConfluxiaFeeManager", [deployer.account.address, relayerWallet.account.address]);
+  const feeManager = await viem.deployContract("ConfluxiaRelayerManager", [deployer.account.address, relayerWallet.account.address, word(727n), zeroAddress]);
   const pool = await viem.deployContract("TAOConfluxia", [
     verifier.address, hasher.address, denomination, treeHeight, feeManager.address,
   ]);
@@ -104,6 +105,19 @@ describe("TAOConfluxia deposits", () => {
     }
   });
 
+  test("rejects a reverting or too-short fee notice even when the fee quote succeeds", async () => {
+    const { pool, verifier, hasher } = await networkHelpers.loadFixture(deployPool);
+    const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
+    for (const delay of [0n, 86_399n, 86_400n]) {
+      const manager = await viem.deployContract("MockFeeNotice", [delay]);
+      const data = encodeDeployData({
+        abi: pool.abi, bytecode, args: [verifier.address, hasher.address, denomination, treeHeight, manager.address],
+      });
+      if (delay === 86_400n) await publicClient.call({ data });
+      else await viem.assertions.revertWithCustomError(publicClient.call({ data }), pool, "InvalidFeeManager");
+    }
+  });
+
   test("records deposits, exact balance changes, and zero-based event indices", async () => {
     const { pool } = await networkHelpers.loadFixture(deployPool);
     const emptyRoot = await pool.read.getLastRoot();
@@ -175,6 +189,23 @@ describe("TAOConfluxia deposits", () => {
 });
 
 describe("TAOConfluxia withdrawals", () => {
+  test("pays a combined recipient and relayer exactly once in aggregate", async () => {
+    const { pool, root, recipient } = await networkHelpers.loadFixture(fundPool);
+    const hash = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, recipient, 7n));
+    await viem.assertions.balancesHaveChanged(hash, [
+      { address: pool.address, amount: -denomination },
+      { address: recipient, amount: denomination },
+    ]);
+  });
+
+  // Characterize destination validation separately from the real verifier tests.
+  test("currently accepts a proof bound to a zero recipient and spends the note", async () => {
+    const { pool, root } = await networkHelpers.loadFixture(fundPool);
+    await pool.write.withdraw(withdrawalArgs(root, firstNullifier, zeroAddress, zeroAddress));
+    assert.equal(await pool.read.isSpent([firstNullifier]), true);
+    assert.equal(await publicClient.getBalance({ address: pool.address }), 0n);
+  });
+
   for (const fee of [0n, 1n, denomination]) {
     test(`pays the recipient and relayer correctly with a fee of ${fee} wei`, async () => {
       const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
@@ -318,7 +349,7 @@ describe("TAOConfluxia withdrawals", () => {
     const callback = await viem.deployContract("ReentrantPoolRecipient", [pool.address, nestedCommitment]);
     const hash = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, callback.address, relayer));
     await viem.assertions.balancesHaveChanged(hash, [{ address: callback.address, amount: denomination }]);
-    assert.equal(await callback.read.reentryError(), "ReentrancyGuard: reentrant call");
+    assert.equal(await callback.read.reentryError(), toFunctionSelector("ReentrancyGuardReentrantCall()"));
     assert.equal(await pool.read.isSpent([firstNullifier]), true);
     assert.equal(await pool.read.commitments([nestedCommitment]), false);
     assert.equal(await pool.read.nextIndex(), 1);

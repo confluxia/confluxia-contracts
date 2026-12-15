@@ -4,10 +4,10 @@
 pragma solidity ^0.8.24;
 
 import "./Confluxia.sol";
-import {ConfluxiaFeeManager} from "./ConfluxiaFeeManager.sol";
+import {ConfluxiaRelayerManager} from "./ConfluxiaRelayerManager.sol";
 
 contract TAOConfluxia is Confluxia {
-  ConfluxiaFeeManager public immutable feeManager;
+  ConfluxiaRelayerManager public immutable feeManager;
 
   error InvalidFeeManager();
   error CombinedFeesExceedDenomination();
@@ -17,11 +17,11 @@ contract TAOConfluxia is Confluxia {
     IHasher _hasher,
     uint256 _denomination,
     uint32 _merkleTreeHeight,
-    ConfluxiaFeeManager _feeManager
+    ConfluxiaRelayerManager _feeManager
   ) Confluxia(_verifier, _hasher, _denomination, _merkleTreeHeight) {
     if (address(_feeManager).code.length == 0) revert InvalidFeeManager();
     (bool quotesFees, bytes memory quote) = address(_feeManager).staticcall(
-      abi.encodeCall(ConfluxiaFeeManager.protocolFee, (_denomination))
+      abi.encodeCall(ConfluxiaRelayerManager.protocolFee, (_denomination))
     );
     if (!quotesFees || quote.length != 32) revert InvalidFeeManager();
     try _feeManager.WITHDRAWAL_FEE_DELAY() returns (uint64 delay) {

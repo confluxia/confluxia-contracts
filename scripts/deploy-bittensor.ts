@@ -19,6 +19,11 @@ if (!treasuryInput || !isAddress(treasuryInput) || treasuryInput === zeroAddress
   throw new Error(`Set ${treasuryKey} in .env to a nonzero EVM address`);
 }
 const treasury = getAddress(treasuryInput);
+const delegate = process.env[`${envPrefix}_DELEGATE`]?.trim();
+if (!delegate || !/^0x[0-9a-f]{64}$/i.test(delegate) || BigInt(delegate) === 0n) {
+  throw new Error(`Set ${envPrefix}_DELEGATE to the 32-byte delegation public key`);
+}
+const freezer = getAddress(process.env[`${envPrefix}_FREEZER`]?.trim() || zeroAddress);
 
 paceBittensorRpc(networkName);
 const { ignition, viem } = await network.create(networkName);
@@ -30,7 +35,7 @@ if (await client.getChainId() !== chainId) {
 const deploymentModule = buildConfluxiaStack(moduleId);
 const { verifier, hasher, feeManager, ...pools } = await ignition.deploy(deploymentModule, {
   config: { blockPollingInterval: 12_000 },
-  parameters: { [moduleId]: { treasury } },
+  parameters: { [moduleId]: { treasury, delegate, freezer } },
   displayUi: true,
 });
 

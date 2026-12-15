@@ -817,17 +817,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@openzeppelin/contracts@npm:3.4.1":
-  version: 3.4.1
-  resolution: "@openzeppelin/contracts@npm:3.4.1"
-  checksum: 10c0/c614fe1c607b8d383ca998e2b854793e33ca68470261e55eede271152baa2cee2d8242d6884dc37805264810e623a625d8a27b914eccf2e1631d638d83309dfa
-  languageName: node
-  linkType: hard
-
-"@openzeppelin/contracts@patch:@openzeppelin/contracts@npm%3A3.4.1#~/.yarn/patches/@openzeppelin-contracts-npm-3.4.1-994ce92f8a.patch":
-  version: 3.4.1
-  resolution: "@openzeppelin/contracts@patch:@openzeppelin/contracts@npm%3A3.4.1#~/.yarn/patches/@openzeppelin-contracts-npm-3.4.1-994ce92f8a.patch::version=3.4.1&hash=b53b24"
-  checksum: 10c0/0feb58669b1616d6ad06665883c4cc126338c489878b6f8b6de25aec46eb06385b3dea248b10a2fb60815594ac8a82fdf43a26ad2b76b1f34ed8f465042971b7
+"@openzeppelin/contracts@npm:5.4.0":
+  version: 5.4.0
+  resolution: "@openzeppelin/contracts@npm:5.4.0"
+  checksum: 10c0/7e05646dee4905fea4493f0fb2ad208abaff84b9f5ef1b9e1a5fc61d0e74d9bc30759bdf0d09a08049cfef6a290623330d83469eadc990a7bba6c2cd09a27e1d
   languageName: node
   linkType: hard
 
@@ -1060,7 +1053,7 @@ __metadata:
     "@nomicfoundation/hardhat-viem": "npm:^3.0.4"
     "@nomicfoundation/hardhat-viem-assertions": "npm:^3.0.5"
     "@nomicfoundation/ignition-core": "npm:^3.0.7"
-    "@openzeppelin/contracts": "patch:@openzeppelin/contracts@npm%3A3.4.1#~/.yarn/patches/@openzeppelin-contracts-npm-3.4.1-994ce92f8a.patch"
+    "@openzeppelin/contracts": "npm:5.4.0"
     "@types/node": "npm:^24.0.0"
     hardhat: "npm:^3.25.0"
     typescript: "npm:~5.9.3"

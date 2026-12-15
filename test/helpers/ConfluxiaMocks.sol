@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import {IHasher} from "../../contracts/confluxia/MerkleTreeWithHistory.sol";
 import {Confluxia, IVerifier} from "../../contracts/confluxia/Confluxia.sol";
-import {ConfluxiaFeeManager} from "../../contracts/confluxia/ConfluxiaFeeManager.sol";
+import {ConfluxiaRelayerManager} from "../../contracts/confluxia/ConfluxiaRelayerManager.sol";
 import {TAOConfluxia} from "../../contracts/confluxia/TAOConfluxia.sol";
 
 contract MockFieldHasher is IHasher {
@@ -23,7 +23,7 @@ contract MockInputVerifier is IVerifier {
 }
 
 contract FullTAOConfluxiaMock is TAOConfluxia {
-  constructor(IVerifier verifier_, IHasher hasher_, uint256 denomination_, ConfluxiaFeeManager feeManager_)
+  constructor(IVerifier verifier_, IHasher hasher_, uint256 denomination_, ConfluxiaRelayerManager feeManager_)
     TAOConfluxia(verifier_, hasher_, denomination_, 20, feeManager_)
   {
     nextIndex = uint32(1) << levels;
@@ -33,7 +33,7 @@ contract FullTAOConfluxiaMock is TAOConfluxia {
 contract ReentrantPoolRecipient {
   Confluxia private immutable pool;
   bytes32 private immutable commitment;
-  string public reentryError;
+  bytes public reentryError;
 
   constructor(Confluxia _pool, bytes32 _commitment) {
     pool = _pool;
@@ -41,40 +41,53 @@ contract ReentrantPoolRecipient {
   }
 
   receive() external payable {
-    try pool.deposit{value: msg.value}(commitment) {} catch Error(string memory reason) {
+    try pool.deposit{value: msg.value}(commitment) {} catch (bytes memory reason) {
       reentryError = reason;
     }
   }
 }
 
 contract ReentrantFeeTreasury {
-  ConfluxiaFeeManager private pool;
+  ConfluxiaRelayerManager private pool;
   bool public rejectPayment = true;
-  string public reentryError;
+  bytes public reentryError;
 
-  function acceptPaymentsFrom(ConfluxiaFeeManager _pool) external {
+  function acceptPaymentsFrom(ConfluxiaRelayerManager _pool) external {
     pool = _pool;
     rejectPayment = false;
   }
 
   receive() external payable {
     require(!rejectPayment, "Treasury rejected payment");
-    try pool.claimProtocolFees() {} catch Error(string memory reason) {
+    try pool.claimProtocolFees() {} catch (bytes memory reason) {
       reentryError = reason;
     }
   }
 }
 
 contract RotatingFeeTreasury {
-  ConfluxiaFeeManager private pool;
+  ConfluxiaRelayerManager private pool;
   address payable private nextTreasury;
 
-  function configure(ConfluxiaFeeManager _pool, address payable _nextTreasury) external {
+  function configure(ConfluxiaRelayerManager _pool, address payable _nextTreasury) external {
     pool = _pool;
     nextTreasury = _nextTreasury;
   }
 
   receive() external payable {
     pool.setFeeTreasury(nextTreasury);
+  }
+}
+
+contract MockFeeNotice {
+  uint64 private immutable delay;
+
+  constructor(uint64 delay_) { delay = delay_; }
+
+  function protocolFee(uint256) external pure returns (uint256) { return 0; }
+
+  function WITHDRAWAL_FEE_DELAY() external view returns (uint64) {
+    require(delay != 0, "Notice unavailable");
+    return delay;
   }
 }

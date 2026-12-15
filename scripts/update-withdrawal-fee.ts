@@ -1,12 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { config, globalOptions, network } from "hardhat";
-import { getAddress, isAddress, isAddressEqual, parseAbi, parseEventLogs, zeroAddress } from "viem";
+import { getAddress, isAddress, isAddressEqual, parseAbi, parseEventLogs, zeroHash, zeroAddress } from "viem";
 
 import { paceBittensorRpc } from "./bittensor-rpc.js";
 
 const feeManagerAbi = parseAbi([
-  "function owner() view returns (address)",
+  "function hasRole(bytes32,address) view returns (bool)",
   "function withdrawalFeeBps() view returns (uint16)",
   "function pendingWithdrawalFeeUpdate() view returns (uint16 feeBps, uint64 executeAfter)",
   "function scheduleWithdrawalFeeUpdate(uint16 feeBps)",
@@ -39,11 +39,11 @@ export default async function updateWithdrawalFee({ operation }: { operation: st
   let address = process.env[addressKey]?.trim();
   if (!address && existsSync(addressesPath)) {
     const addresses = JSON.parse(readFileSync(addressesPath, "utf8")) as Record<string, unknown>;
-    const recordedAddress = addresses[`Confluxia${isTestnet ? "Testnet" : "Mainnet"}#ConfluxiaFeeManager`];
+    const recordedAddress = addresses[`Confluxia${isTestnet ? "Testnet" : "Mainnet"}#ConfluxiaRelayerManager`];
     if (typeof recordedAddress === "string") address = recordedAddress;
   }
   if (!address || !isAddress(address) || isAddressEqual(address, zeroAddress)) {
-    throw new Error(`Set ${addressKey} in .env or deploy a stack with ConfluxiaFeeManager`);
+    throw new Error(`Set ${addressKey} in .env or deploy a stack with ConfluxiaRelayerManager`);
   }
   const feeManager = { address: getAddress(address), abi: feeManagerAbi };
 
@@ -81,9 +81,9 @@ export default async function updateWithdrawalFee({ operation }: { operation: st
     const [walletClient] = await connection.viem.getWalletClients();
     if (!walletClient) throw new Error(`Configure a funded signer for ${networkName}`);
     if (operation !== "execute") {
-      const owner = await publicClient.readContract({ ...feeManager, functionName: "owner" });
-      if (!isAddressEqual(walletClient.account.address, owner)) {
-        throw new Error(`Use the private key for the fee manager owner ${owner} on ${networkName}`);
+      const admin = await publicClient.readContract({ ...feeManager, functionName: "hasRole", args: [zeroHash, walletClient.account.address] });
+      if (!admin) {
+        throw new Error(`Use the private key for the manager admin on ${networkName}`);
       }
     }
 

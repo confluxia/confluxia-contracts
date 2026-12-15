@@ -24,7 +24,7 @@
     "deploy:sepolia": "hardhat ignition deploy ignition/modules/ConfluxiaVerifier.ts --network sepolia"
   },
   "dependencies": {
-    "@openzeppelin/contracts": "patch:@openzeppelin/contracts@npm%3A3.4.1#~/.yarn/patches/@openzeppelin-contracts-npm-3.4.1-994ce92f8a.patch"
+    "@openzeppelin/contracts": "5.4.0"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-ignition": "^3.1.2",
