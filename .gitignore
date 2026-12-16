@@ -7,8 +7,6 @@
 /cache/
 /coverage/
 /coverage.json
-/ignition/deployments/chain-31337/
-/ignition/deployments/local-*/
 /.env
 /.env.*
 !/.env.example

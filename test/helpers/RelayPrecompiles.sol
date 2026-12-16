@@ -63,6 +63,26 @@ contract RelayPrecompiles {
     destination = who;
     if (!skipReturn) custody = custody - amount + exitDust;
   }
+  function moveStake(bytes32 origin, bytes32 target, uint256 from, uint256 to, uint256 amount) external {
+    require(!fail && from == subnet() && to == subnet() && origin == held() && amount <= custody);
+    if (skipReturn) return;
+    otherStake[origin] = custody - amount;
+    custody = otherStake[target] + amount;
+    otherStake[target] = 0;
+    swapped = target;
+  }
+  mapping(bytes32 => bytes32) private successors;
+  function setSuccessor(bytes32 hotkey, bytes32 successor) external { successors[hotkey] = successor; }
+  function getHotkeySuccessor(bytes32 hotkey, uint16) external view returns (bool, bytes32) {
+    return (successors[hotkey] != 0, successors[hotkey]);
+  }
+  uint64 private registration;
+  bool private dissolved;
+  function setRegistration(uint64 blockNumber) external { registration = blockNumber; dissolved = blockNumber == 0; }
+  function getNetworkRegistrationBlock(uint16 id) external view returns (uint64) {
+    require(id == subnet());
+    return dissolved ? 0 : registration == 0 ? 100 : registration;
+  }
   function getAlphaPrice(uint16 id) external view returns (uint256) {
     require(id == subnet());
     return spot;

@@ -817,6 +817,15 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@openzeppelin/contracts-upgradeable@npm:5.4.0":
+  version: 5.4.0
+  resolution: "@openzeppelin/contracts-upgradeable@npm:5.4.0"
+  peerDependencies:
+    "@openzeppelin/contracts": 5.4.0
+  checksum: 10c0/0bf78ad1a42151eb41eb7ff6645714a65649766643514b704d398927fe72533d2a143557306610db93f625124dfef9ee06b2c9ca624ada16074962cbcb622b6b
+  languageName: node
+  linkType: hard
+
 "@openzeppelin/contracts@npm:5.4.0":
   version: 5.4.0
   resolution: "@openzeppelin/contracts@npm:5.4.0"
@@ -1054,6 +1063,7 @@ __metadata:
     "@nomicfoundation/hardhat-viem-assertions": "npm:^3.0.5"
     "@nomicfoundation/ignition-core": "npm:^3.0.7"
     "@openzeppelin/contracts": "npm:5.4.0"
+    "@openzeppelin/contracts-upgradeable": "npm:5.4.0"
     "@types/node": "npm:^24.0.0"
     hardhat: "npm:^3.25.0"
     typescript: "npm:~5.9.3"

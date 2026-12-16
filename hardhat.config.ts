@@ -8,6 +8,9 @@ if (existsSync(envFile)) {
   loadEnvFile(envFile);
 }
 
+const optimizer = { enabled: true, runs: 200 };
+const outputSelection = { "*": { "*": ["storageLayout"] } };
+
 export default defineConfig({
   plugins: [hardhatToolboxViem],
   tasks: [
@@ -15,21 +18,31 @@ export default defineConfig({
       .addPositionalArgument({ name: "operation", description: "Fee rate (0 to 10 bps), status, execute, or cancel" })
       .setAction(() => import("./scripts/update-withdrawal-fee.js"))
       .build(),
+    task("upgrade-relayer-manager", "Upgrade the relayer manager behind its proxy")
+      .addPositionalArgument({ name: "operation", description: "apply, status or cancel", defaultValue: "apply" })
+      .setAction(() => import("./scripts/upgrade-relayer-manager.js"))
+      .build(),
   ],
   solidity: {
-    version: "0.8.24",
-    settings: {
-      evmVersion: "cancun",
-      optimizer: { enabled: true, runs: 200 },
+    // The upgrade script needs storage layouts. Deployments and upgrades use the production profile, which does not
+    // inherit settings from the default one. Its EVM version is the one used on Bittensor so far.
+    profiles: {
+      default: {
+        version: "0.8.24",
+        settings: { evmVersion: "cancun", optimizer, outputSelection },
+      },
+      production: {
+        version: "0.8.24",
+        settings: { evmVersion: "shanghai", optimizer, outputSelection },
+      },
     },
+    npmFilesToBuild: [
+      "@openzeppelin/contracts/governance/TimelockController.sol",
+      "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol",
+      "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol",
+    ],
   },
   networks: {
-    localhost: {
-      type: "http",
-      chainType: "l1",
-      chainId: 31337,
-      url: "http://127.0.0.1:8545",
-    },
     bittensorMainnet: {
       type: "http",
       chainType: "l1",
@@ -43,18 +56,6 @@ export default defineConfig({
       chainId: 945,
       url: process.env.BITTENSOR_TESTNET_RPC_URL?.trim() || "https://test.chain.opentensor.ai",
       accounts: [configVariable("BITTENSOR_TESTNET_PRIVATE_KEY")],
-    },
-    sepolia: {
-      type: "http",
-      chainType: "l1",
-      chainId: 11155111,
-      url: configVariable("SEPOLIA_RPC_URL"),
-      accounts: [configVariable("SEPOLIA_PRIVATE_KEY")],
-    },
-  },
-  verify: {
-    etherscan: {
-      apiKey: configVariable("ETHERSCAN_API_KEY"),
     },
   },
 });

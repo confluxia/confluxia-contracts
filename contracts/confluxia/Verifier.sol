@@ -29,15 +29,13 @@ library Pairing {
 
   /*
    * @return The BN254 addition precompile. Bittensor uses 0x06 for runtime dispatch and puts addition
-   *         at 0x09. Each candidate must compute G + G correctly, so that a pool keeps working
+   *         at 0x09, so that address comes first. Each candidate must compute G + G correctly, so that a pool keeps working
    *         if the chain later moves addition to the standard Ethereum address.
    */
   function addPrecompile() internal view returns (uint256) {
-    bool isBittensor = block.chainid == 964 || block.chainid == 945;
-    (uint256 preferred, uint256 alternative) = isBittensor ? (9, 6) : (6, 9);
-    if (addsPoints(preferred)) return preferred;
-    require(addsPoints(alternative), "pairing-add-unavailable");
-    return alternative;
+    if (addsPoints(9)) return 9;
+    require(addsPoints(6), "pairing-add-unavailable");
+    return 6;
   }
 
   function addsPoints(uint256 precompile) private view returns (bool) {

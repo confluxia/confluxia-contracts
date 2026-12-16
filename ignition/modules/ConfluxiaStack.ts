@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { buildModule } from "@nomicfoundation/hardhat-ignition/modules";
 import { keccak256, parseAbi, parseEther, slice, type Hex } from "viem";
 
+import { deployManager } from "./ConfluxiaRelayerManager.js";
 import confluxiaVerifierModule from "./ConfluxiaVerifier.js";
 
 // Generated with createCode("mimcsponge", 220) from tornadocash/circomlib at c372f14d324d57339c88451834bf2824e73bbdbc.
@@ -30,13 +31,8 @@ export const poolDenominationsTao = ["0.1", "1", "10", "100", "1000"] as const;
 export function buildConfluxiaStack(moduleId: string) {
   return buildModule(moduleId, (m) => {
     const { verifier } = m.useModule(confluxiaVerifierModule);
-    const admin = m.getParameter<string>("admin");
-    const treasury = m.getParameter<string>("treasury");
     const hasher = m.contract("MiMCSponge", hasherArtifact);
-    const netuid = m.getParameter<number>("netuid");
-    const delegate = m.getParameter<string>("delegate");
-    const freezer = m.getParameter<string>("freezer");
-    const feeManager = m.contract("ConfluxiaRelayerManager", [admin, treasury, netuid, delegate, freezer]);
+    const { manager: feeManager, managerImplementation, timelock } = deployManager(m);
 
     const poolEntries = poolDenominationsTao.map((amount) => {
       const denomination = parseEther(amount);
@@ -50,6 +46,6 @@ export function buildConfluxiaStack(moduleId: string) {
       (typeof poolEntries)[number][1]
     >;
 
-    return { verifier, hasher, feeManager, ...pools };
+    return { verifier, hasher, feeManager, managerImplementation, timelock, ...pools };
   });
 }

@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { artifacts, network } from "hardhat";
 import { encodeAbiParameters, encodeDeployData, getAddress, parseEther, toHex, zeroAddress, zeroHash, type Address, type Hex } from "viem";
+import { deployManager } from "./helpers/deploy-manager.js";
 
 const { viem, networkHelpers } = await network.create("default");
 const publicClient = await viem.getPublicClient();
 const denomination = parseEther("1");
 const treeHeight = 20;
+const rao = 1_000_000_000n;
 const word = (value: bigint) => toHex(value, { size: 32 });
 const firstCommitment = word(1n);
 const firstNullifier = word(101n);
@@ -17,7 +19,7 @@ async function deployPool() {
   const hasher = await viem.deployContract("MockFieldHasher");
   const verifier = await viem.deployContract("MockInputVerifier");
   const [deployer, recipientWallet, relayerWallet] = await viem.getWalletClients();
-  const feeManager = await viem.deployContract("ConfluxiaRelayerManager", [deployer.account.address, relayerWallet.account.address, 727, word(727n), zeroAddress]);
+  const feeManager = await deployManager(viem, [deployer.account.address, relayerWallet.account.address, 727, word(727n), zeroAddress]);
   const pool = await viem.deployContract("TAOConfluxia", [
     verifier.address, hasher.address, denomination, treeHeight, feeManager.address,
   ]);
@@ -202,7 +204,7 @@ describe("TAOConfluxia deposits", () => {
 describe("TAOConfluxia withdrawals", () => {
   test("pays a combined recipient and relayer exactly once in aggregate", async () => {
     const { pool, root, recipient } = await networkHelpers.loadFixture(fundPool);
-    const hash = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, recipient, 7n));
+    const hash = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, recipient, 7n * rao));
     await viem.assertions.balancesHaveChanged(hash, [
       { address: pool.address, amount: -denomination },
       { address: recipient, amount: denomination },
@@ -220,7 +222,7 @@ describe("TAOConfluxia withdrawals", () => {
     assert.equal(await pool.read.isSpent([firstNullifier]), true);
   });
 
-  for (const fee of [0n, 1n, denomination]) {
+  for (const fee of [0n, rao, denomination]) {
     test(`pays the recipient and relayer correctly with a fee of ${fee} wei`, async () => {
       const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
       assert.equal(await pool.read.isSpent([firstNullifier]), false);
@@ -255,7 +257,7 @@ describe("TAOConfluxia withdrawals", () => {
   test("rejects fees above the denomination, zero and unknown roots, and proofs bound to different inputs", async () => {
     const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
     await viem.assertions.revertWith(
-      pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer, denomination + 1n)),
+      pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer, denomination + rao)),
       "Fee exceeds transfer value",
     );
     for (const invalidRoot of [zeroHash, word(303n)]) {
@@ -343,7 +345,7 @@ describe("TAOConfluxia withdrawals", () => {
     const { pool, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
     const rejectingRelayer = await viem.deployContract("BadRecipient");
     const recipientBalance = await publicClient.getBalance({ address: recipient });
-    const rejected = withdrawalArgs(root, firstNullifier, recipient, rejectingRelayer.address, 1n);
+    const rejected = withdrawalArgs(root, firstNullifier, recipient, rejectingRelayer.address, rao);
     await viem.assertions.revertWith(
       pool.write.withdraw(rejected, { gas: 1_000_000n }),
       "payment to _relayer did not go thru",
@@ -352,8 +354,8 @@ describe("TAOConfluxia withdrawals", () => {
     assert.equal(await publicClient.getBalance({ address: pool.address }), denomination);
     assert.equal(await pool.read.isSpent([firstNullifier]), false);
 
-    const retry = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer, 1n));
-    await viem.assertions.balancesHaveChanged(retry, [{ address: recipient, amount: denomination - 1n }]);
+    const retry = await pool.write.withdraw(withdrawalArgs(root, firstNullifier, recipient, relayer, rao));
+    await viem.assertions.balancesHaveChanged(retry, [{ address: recipient, amount: denomination - rao }]);
     assert.equal(await pool.read.isSpent([firstNullifier]), true);
   });
 
@@ -368,5 +370,66 @@ describe("TAOConfluxia withdrawals", () => {
     assert.equal(await pool.read.commitments([nestedCommitment]), false);
     assert.equal(await pool.read.nextIndex(), 1);
     assert.equal(await pool.read.getLastRoot(), root);
+  });
+
+  test("limits the fee and still pays out when an upgraded fee manager misbehaves", async () => {
+    const { verifier, hasher, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
+    const manager = await viem.deployContract("MockHostileManager");
+    const pool = await viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, denomination, treeHeight, manager.address]);
+    const cap = denomination / 100n;
+    // [quote mode, accrual mode, expected fee, skipped]. See MockHostileManager for the modes.
+    const cases = [[0, 0, cap, false], [1, 0, 0n, false], [2, 0, 0n, false], [3, 0, 0n, false], [0, 1, 0n, true], [0, 2, 0n, true]] as const;
+    for (const [index] of cases.entries()) await pool.write.deposit([word(BigInt(index + 1))], { value: denomination });
+    const root = await pool.read.getLastRoot();
+    for (const [index, [quoteMode, accrueMode, fee, skipped]] of cases.entries()) {
+      await manager.write.configure([quoteMode, accrueMode]);
+      const hash = await pool.write.withdraw(withdrawalArgs(root, word(BigInt(index + 101)), recipient, relayer, 5n * rao));
+      await viem.assertions.balancesHaveChanged(hash, [
+        { address: pool.address, amount: -denomination },
+        { address: manager.address, amount: fee },
+        { address: recipient, amount: denomination - fee - 5n * rao },
+        { address: relayer, amount: 5n * rao },
+      ]);
+      if (skipped) await viem.assertions.emitWithArgs(Promise.resolve(hash), pool, "ProtocolFeeSkipped", [cap]);
+    }
+  });
+
+  test("charges quotes up to 1% as they are and reduces higher ones to 1%", async () => {
+    const { verifier, hasher, recipient, relayer } = await networkHelpers.loadFixture(deployPool);
+    const manager = await viem.deployContract("MockHostileManager");
+    const pool = await viem.deployContract("TAOConfluxia", [verifier.address, hasher.address, denomination, treeHeight, manager.address]);
+    const cap = denomination / 100n;
+    assert.equal(await pool.read.MAX_PROTOCOL_FEE_BPS(), 100n);
+    const cases = [[cap - rao, cap - rao], [cap - 1n, cap - rao], [cap, cap], [cap + 1n, cap], [2n ** 256n - 1n, cap]] as const;
+    for (const [index] of cases.entries()) await pool.write.deposit([word(BigInt(index + 1))], { value: denomination });
+    const root = await pool.read.getLastRoot();
+    for (const [index, [quote, fee]] of cases.entries()) {
+      await manager.write.setQuote([quote]);
+      const hash = await pool.write.withdraw(withdrawalArgs(root, word(BigInt(index + 101)), recipient, relayer));
+      await viem.assertions.balancesHaveChanged(hash, [
+        { address: manager.address, amount: fee },
+        { address: recipient, amount: denomination - fee },
+      ]);
+    }
+  });
+
+  test("cannot skip the fee by limiting gas", async () => {
+    const { pool, feeManager, root, recipient, relayer } = await networkHelpers.loadFixture(fundPool);
+    await feeManager.write.scheduleWithdrawalFeeUpdate([10]);
+    await networkHelpers.time.increase(86_400);
+    await feeManager.write.executeWithdrawalFeeUpdate();
+    const args = withdrawalArgs(root, firstNullifier, recipient, relayer);
+    const fee = denomination / 1_000n;
+    let succeeded = 0;
+    for (let gas = 60_000n; gas <= 400_000n; gas += 2_000n) {
+      const snapshot = await networkHelpers.takeSnapshot();
+      const hash = await pool.write.withdraw(args, { gas }).catch(() => undefined);
+      if (hash && (await publicClient.getTransactionReceipt({ hash })).status === "success") {
+        succeeded++;
+        assert.equal(await feeManager.read.accruedProtocolFees(), fee, `gas ${gas}`);
+      }
+      await snapshot.restore();
+    }
+    assert.ok(succeeded > 10);
   });
 });

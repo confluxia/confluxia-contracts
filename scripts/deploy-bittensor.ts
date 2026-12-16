@@ -1,10 +1,11 @@
 import { createInterface } from "node:readline/promises";
-import { globalOptions, network } from "hardhat";
+import { artifacts, globalOptions, network } from "hardhat";
 import { encodeAbiParameters, getAddress, isAddress, parseEther, zeroAddress, zeroHash } from "viem";
 
 import { buildConfluxiaStack, poolDenominationsTao } from "../ignition/modules/ConfluxiaStack.js";
 import { paceBittensorRpc } from "./bittensor-rpc.js";
 import { proofWords, publicInputs } from "./known-proof.js";
+import { readUpgradeState, recordImplementation, recordsPath } from "./manager-upgrades.js";
 
 const networkName = globalOptions.network;
 if (networkName !== "bittensorTestnet" && networkName !== "bittensorMainnet") {
@@ -50,6 +51,13 @@ if (freezerInput && !isAddress(freezerInput)) {
   throw new Error(`${freezerKey} must be an EVM address or blank`);
 }
 const freezer = freezerInput ? getAddress(freezerInput) : zeroAddress;
+const upgradeDelayKey = `${envPrefix}_UPGRADE_DELAY`;
+// Eight days let an operator leave with the initial seven-day exit delay before an upgrade applies.
+const upgradeDelayInput = process.env[upgradeDelayKey]?.trim() || (isTestnet ? "0" : "691200");
+const upgradeDelay = Number(upgradeDelayInput);
+if (!/^[0-9]+$/.test(upgradeDelayInput) || upgradeDelay > 30 * 86_400 || (!isTestnet && upgradeDelay < 86_400)) {
+  throw new Error(`${upgradeDelayKey} must be ${isTestnet ? 0 : 86_400} to ${30 * 86_400} seconds`);
+}
 
 paceBittensorRpc(networkName);
 const { ignition, viem } = await network.create(networkName);
@@ -70,7 +78,7 @@ if (!isTestnet) {
     throw new Error(`${adminKey} must be a deployed multisig contract`);
   }
   if (!process.stdin.isTTY) throw new Error("Run the mainnet deployment from an interactive terminal");
-  console.log({ network: networkName, deployer: deployerAddress, admin, treasury, netuid, delegate, freezer, pools: poolDenominationsTao });
+  console.log({ network: networkName, deployer: deployerAddress, admin, treasury, netuid, delegate, freezer, upgradeDelay, pools: poolDenominationsTao });
   const prompt = createInterface({ input: process.stdin, output: process.stdout });
   const answer = await prompt.question("Type 'deploy mainnet' to continue: ");
   prompt.close();
@@ -78,11 +86,13 @@ if (!isTestnet) {
 }
 
 const deploymentModule = buildConfluxiaStack(moduleId);
-const { verifier, hasher, feeManager, ...pools } = await ignition.deploy(deploymentModule, {
+const { verifier, hasher, feeManager, managerImplementation, timelock, ...pools } = await ignition.deploy(deploymentModule, {
   config: { blockPollingInterval: 12_000 },
-  parameters: { [moduleId]: { admin, treasury, netuid, delegate, freezer } },
+  parameters: { [moduleId]: { admin, treasury, netuid, delegate, freezer, upgradeDelay } },
   displayUi: true,
 });
+// Record the layout first, so that a failed check below cannot leave a proxy that the upgrade script refuses.
+await recordImplementation(artifacts, recordsPath(chainId), managerImplementation.address);
 
 const pool = pools[poolDenominationsTao[0]];
 const emptyLeaf = await pool.read.zeros([0n]);
@@ -116,6 +126,16 @@ if ((await feeManager.read.delegate()).toLowerCase() !== delegate.toLowerCase())
 
 if (await feeManager.read.NETUID() !== netuid) throw new Error("Unexpected netuid on the fee manager");
 
+const upgradeState = await readUpgradeState(client, feeManager.address);
+if (upgradeState.implementation !== getAddress(managerImplementation.address) ||
+    upgradeState.timelock !== getAddress(timelock.address)) {
+  throw new Error("Unexpected implementation or upgrade owner on the fee manager proxy");
+}
+for (const role of [await timelock.read.PROPOSER_ROLE(), await timelock.read.CANCELLER_ROLE(), await timelock.read.EXECUTOR_ROLE()]) {
+  if (!await timelock.read.hasRole([role, admin])) throw new Error("The admin cannot manage upgrades");
+}
+if (await timelock.read.getMinDelay() !== BigInt(upgradeDelay)) throw new Error("Unexpected upgrade delay");
+
 const poolAddresses = await Promise.all(poolDenominationsTao.map(async (denominationTao) => {
   const denominationPool = pools[denominationTao];
   if (await denominationPool.read.denomination() !== parseEther(denominationTao)) {
@@ -139,5 +159,8 @@ console.log({
   verifier: verifier.address,
   hasher: hasher.address,
   feeManager: feeManager.address,
+  managerImplementation: managerImplementation.address,
+  upgradeTimelock: timelock.address,
+  upgradeDelay,
   pools: poolAddresses,
 });

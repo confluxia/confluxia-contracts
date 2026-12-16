@@ -18,6 +18,7 @@ import {
   type Address,
   type Hex,
 } from "viem";
+import { deployManager, encodeManagerDeployment } from "./helpers/deploy-manager.js";
 
 const { viem, networkHelpers } = await network.create("default");
 const publicClient = await viem.getPublicClient();
@@ -25,13 +26,14 @@ const denomination = parseEther("1");
 const treeHeight = 20;
 const maxFee = denomination / 1_000n;
 const relayerFee = parseEther("0.01");
+const rao = 1_000_000_000n;
 const word = (value: bigint) => toHex(value, { size: 32 });
 
 async function deployPools() {
   const hasher = await viem.deployContract("MockFieldHasher");
   const verifier = await viem.deployContract("MockInputVerifier");
   const [deployer, admin, recipient, relayer, treasury] = await viem.getWalletClients();
-  const feeManager = await viem.deployContract("ConfluxiaRelayerManager", [admin.account.address, treasury.account.address, 727, word(727n), zeroAddress]);
+  const feeManager = await deployManager(viem, [admin.account.address, treasury.account.address, 727, word(727n), zeroAddress]);
   const taoArgs = [verifier.address, hasher.address, denomination, treeHeight, feeManager.address] as const;
   const taoPool = await viem.deployContract("TAOConfluxia", taoArgs);
   return { feeManager, taoPool, taoArgs, deployer, admin, recipient, relayer, treasury };
@@ -150,27 +152,27 @@ describe("ConfluxiaRelayerManager", () => {
 
   test("lets an admin sweep untracked funds without touching accrued fees", async () => {
     const { feeManager, admin, treasury, recipient } = await networkHelpers.loadFixture(deployPools);
-    await feeManager.write.accrueProtocolFee({ value: 5n });
+    await feeManager.write.accrueProtocolFee({ value: 5n * rao });
     await viem.assertions.revertWithCustomError(
-      feeManager.write.sweepSurplus({ account: admin.account }), feeManager, "NoFeesToClaim");
-    await networkHelpers.setBalance(feeManager.address, 12n);
+      feeManager.write.sweepSurplus({ account: admin.account }), feeManager, "NoSurplus");
+    await networkHelpers.setBalance(feeManager.address, 12n * rao);
     await viem.assertions.revertWithCustomError(
       feeManager.write.sweepSurplus({ account: recipient.account }), feeManager, "AccessControlUnauthorizedAccount");
     const sweep = await feeManager.write.sweepSurplus({ account: admin.account });
-    await viem.assertions.balancesHaveChanged(sweep, [{ address: treasury.account.address, amount: 7n }]);
+    await viem.assertions.balancesHaveChanged(sweep, [{ address: treasury.account.address, amount: 7n * rao }]);
     await feeManager.write.claimProtocolFees();
     assert.equal(await publicClient.getBalance({ address: feeManager.address }), 0n);
   });
 
   test("reports no surplus and still pays all fees when the chain hides the existential deposit", async () => {
     const { feeManager, treasury } = await networkHelpers.loadFixture(deployPools);
-    await feeManager.write.accrueProtocolFee({ value: 1000n });
+    await feeManager.write.accrueProtocolFee({ value: 1000n * rao });
     // Bittensor reports 500 rao less than the account holds.
-    await networkHelpers.setBalance(feeManager.address, 500n);
+    await networkHelpers.setBalance(feeManager.address, 500n * rao);
     assert.equal(await feeManager.read.surplusTao(), 0n);
-    await networkHelpers.setBalance(feeManager.address, 1000n);
+    await networkHelpers.setBalance(feeManager.address, 1000n * rao);
     const claim = await feeManager.write.claimProtocolFees();
-    await viem.assertions.balancesHaveChanged(claim, [{ address: treasury.account.address, amount: 1000n }]);
+    await viem.assertions.balancesHaveChanged(claim, [{ address: treasury.account.address, amount: 1000n * rao }]);
     assert.equal(await feeManager.read.accruedProtocolFees(), 0n);
   });
 
@@ -228,9 +230,9 @@ describe("ConfluxiaRelayerManager", () => {
   test("rejects a zero admin, a zero treasury, and its own address as treasury", async () => {
     const { deployer, feeManager, admin, treasury } = await networkHelpers.loadFixture(deployPools);
     const account = deployer.account.address;
+    const implementation = await viem.deployContract("ConfluxiaRelayerManager");
     const nonce = await publicClient.getTransactionCount({ address: account });
     const ownAddress = getContractAddress({ from: account, nonce: BigInt(nonce) });
-    const { bytecode } = await artifacts.readArtifact("ConfluxiaRelayerManager");
     const cases = [
       [zeroAddress, treasury.account.address, "InvalidRoleAccount"],
       [admin.account.address, zeroAddress, "InvalidTreasury"],
@@ -238,7 +240,7 @@ describe("ConfluxiaRelayerManager", () => {
     ] as const;
 
     for (const [feeAdmin, feeTreasury, expectedError] of cases) {
-      const data = encodeDeployData({ abi: feeManager.abi, bytecode, args: [feeAdmin, feeTreasury, 727, word(727n), zeroAddress] });
+      const data = await encodeManagerDeployment(implementation.address, [feeAdmin, feeTreasury, 727, word(727n), zeroAddress]);
       await viem.assertions.revertWithCustomError(publicClient.call({ account, data }), feeManager, expectedError);
     }
   });
@@ -289,7 +291,7 @@ describe("ConfluxiaRelayerManager", () => {
   test("records the actual claim recipient when the treasury updates its address during payment", async () => {
     const { treasury } = await networkHelpers.loadFixture(deployPools);
     const rotatingTreasury = await viem.deployContract("RotatingFeeTreasury");
-    const feeManager = await viem.deployContract("ConfluxiaRelayerManager", [rotatingTreasury.address, rotatingTreasury.address, 727, word(727n), zeroAddress]);
+    const feeManager = await deployManager(viem, [rotatingTreasury.address, rotatingTreasury.address, 727, word(727n), zeroAddress]);
     const newTreasury = getAddress(treasury.account.address);
     const claimRecipient = getAddress(rotatingTreasury.address);
     await rotatingTreasury.write.configure([feeManager.address, newTreasury]);
@@ -309,7 +311,7 @@ describe("ConfluxiaRelayerManager", () => {
   test("rounds fee quotes down and handles uint256.max without overflow", async () => {
     const { feeManager, admin } = await networkHelpers.loadFixture(deployPools);
     await applyFee(feeManager, 10, admin.account.address);
-    for (const [amount, expected] of [[0n, 0n], [999n, 0n], [1_501n, 1n], [maxUint256, maxUint256 / 1_000n]]) {
+    for (const [amount, expected] of [[0n, 0n], [1_000n * rao - 1n, 0n], [1_501n * rao, rao], [maxUint256, maxUint256 / 1_000n / rao * rao]]) {
       assert.equal(await feeManager.read.protocolFee([amount]), expected);
     }
   });
@@ -385,11 +387,11 @@ describe("ConfluxiaRelayerManager", () => {
     assert.equal(await feeManager.read.accruedProtocolFees(), 0n);
   });
 
-  test("charges zero wei below the rounding threshold and one wei at the threshold", async () => {
+  test("charges nothing below the rounding threshold and one rao at the threshold", async () => {
     const { feeManager, taoArgs, admin, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
     const [verifier, hasher, , height] = taoArgs;
     await applyFee(feeManager, 10, admin.account.address);
-    for (const [amount, expectedFee] of [[999n, 0n], [1_000n, 1n]]) {
+    for (const [amount, expectedFee] of [[999n * rao, 0n], [1_000n * rao, rao]]) {
       const pool = await viem.deployContract("TAOConfluxia", [verifier, hasher, amount, height, feeManager.address]);
       await pool.write.deposit([word(1n)], { value: amount });
       const root = await pool.read.getLastRoot();
@@ -446,7 +448,7 @@ describe("ConfluxiaRelayerManager", () => {
     const maximumRelayerFee = denomination - maxFee;
     const args = (fee: bigint) => withdrawalArgs(root, nullifier, recipient.account.address, relayer.account.address, fee);
     await viem.assertions.revertWithCustomError(
-      taoPool.write.withdraw(args(maximumRelayerFee + 1n)), taoPool, "CombinedFeesExceedDenomination",
+      taoPool.write.withdraw(args(maximumRelayerFee + rao)), taoPool, "CombinedFeesExceedDenomination",
     );
     assert.equal(await taoPool.read.isSpent([nullifier]), false);
     assert.equal(await feeManager.read.accruedProtocolFees(), 0n);
@@ -493,7 +495,7 @@ describe("ConfluxiaRelayerManager", () => {
   test("retries a failed treasury claim, blocks reentry, and pays only tracked fees", async () => {
     const { taoArgs, admin, recipient, relayer } = await networkHelpers.loadFixture(deployPools);
     const treasury = await viem.deployContract("ReentrantFeeTreasury");
-    const feeManager = await viem.deployContract("ConfluxiaRelayerManager", [admin.account.address, treasury.address, 727, word(727n), zeroAddress]);
+    const feeManager = await deployManager(viem, [admin.account.address, treasury.address, 727, word(727n), zeroAddress]);
     const [verifier, hasher, amount, height] = taoArgs;
     const taoPool = await viem.deployContract("TAOConfluxia", [verifier, hasher, amount, height, feeManager.address]);
     const excessBalance = 7n;
@@ -521,67 +523,57 @@ describe("ConfluxiaRelayerManager", () => {
   });
 });
 
-describe("ConfluxiaRelayerManager on Bittensor", () => {
-  // 42 stands for any other Bittensor network.
-  for (const chainId of [945, 964, 42]) {
-    test(`settles and claims only whole rao on chain ${chainId}`, async () => {
-      // Hardhat transfers exact wei. The chain ID activates the contract's Bittensor precision checks.
-      const { viem: bittensorViem, networkHelpers: bittensorHelpers } =
-        await network.create({ network: "default", override: { chainId } });
-      const client = await bittensorViem.getPublicClient();
-      const [admin, recipient, relayer, treasury] = await bittensorViem.getWalletClients();
-      const feeManager = await bittensorViem.deployContract("ConfluxiaRelayerManager", [admin.account.address, treasury.account.address, 727, word(727n), zeroAddress]);
-      const weiPerRao = 1_000_000_000n;
-      assert.equal(await client.getChainId(), chainId);
+describe("ConfluxiaRelayerManager settlement", () => {
+  test("settles and claims only whole rao", async () => {
+    const { feeManager, admin, recipient, relayer, treasury } = await networkHelpers.loadFixture(deployPools);
 
-      await feeManager.write.accrueProtocolFee({ value: weiPerRao });
-      for (const value of [weiPerRao - 1n, weiPerRao + 1n]) {
-        await bittensorViem.assertions.revertWithCustomError(
-          feeManager.write.accrueProtocolFee({ value }),
-          feeManager,
-          "InvalidProtocolFeePrecision",
-        );
-      }
-      assert.equal(await feeManager.read.accruedProtocolFees(), weiPerRao);
-      assert.equal(await client.getBalance({ address: feeManager.address }), weiPerRao);
+    await feeManager.write.accrueProtocolFee({ value: rao });
+    for (const value of [rao - 1n, rao + 1n]) {
+      await viem.assertions.revertWithCustomError(
+        feeManager.write.accrueProtocolFee({ value }),
+        feeManager,
+        "InvalidProtocolFeePrecision",
+      );
+    }
+    assert.equal(await feeManager.read.accruedProtocolFees(), rao);
+    assert.equal(await publicClient.getBalance({ address: feeManager.address }), rao);
 
-      const poolDenomination = 1_501n * weiPerRao;
-      const hasher = await bittensorViem.deployContract("MockFieldHasher");
-      const verifier = await bittensorViem.deployContract("MockInputVerifier");
-      const pool = await bittensorViem.deployContract("TAOConfluxia", [
-        verifier.address, hasher.address, poolDenomination, treeHeight, feeManager.address,
-      ]);
-      const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
-      const data = encodeDeployData({ abi: pool.abi, bytecode, args: [
-        verifier.address, hasher.address, poolDenomination + 1n, treeHeight, feeManager.address] });
-      await bittensorViem.assertions.revertWithCustomErrorWithArgs(
-        client.call({ data }), pool, "InvalidPrecision", [poolDenomination + 1n]);
-      await applyFee(feeManager, 10, admin.account.address, bittensorHelpers);
-      assert.equal(await feeManager.read.protocolFee([999n * weiPerRao]), 0n);
-      assert.equal(await feeManager.read.protocolFee([poolDenomination]), weiPerRao);
+    const poolDenomination = 1_501n * rao;
+    const hasher = await viem.deployContract("MockFieldHasher");
+    const verifier = await viem.deployContract("MockInputVerifier");
+    const pool = await viem.deployContract("TAOConfluxia", [
+      verifier.address, hasher.address, poolDenomination, treeHeight, feeManager.address,
+    ]);
+    const { bytecode } = await artifacts.readArtifact("TAOConfluxia");
+    const data = encodeDeployData({ abi: pool.abi, bytecode, args: [
+      verifier.address, hasher.address, poolDenomination + 1n, treeHeight, feeManager.address] });
+    await viem.assertions.revertWithCustomErrorWithArgs(
+      publicClient.call({ data }), pool, "InvalidPrecision", [poolDenomination + 1n]);
+    await applyFee(feeManager, 10, admin.account.address);
+    assert.equal(await feeManager.read.protocolFee([999n * rao]), 0n);
+    assert.equal(await feeManager.read.protocolFee([poolDenomination]), rao);
 
-      await pool.write.deposit([word(1n)], { value: poolDenomination });
-      const root = await pool.read.getLastRoot();
-      await bittensorViem.assertions.revertWithCustomErrorWithArgs(
-        pool.write.withdraw(withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address, 1n)),
-        pool, "InvalidPrecision", [1n]);
-      const withdrawal = await pool.write.withdraw(withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address, 0n));
-      await bittensorViem.assertions.balancesHaveChanged(withdrawal, [
-        { address: feeManager.address, amount: weiPerRao },
-        { address: recipient.account.address, amount: poolDenomination - weiPerRao },
-      ]);
+    await pool.write.deposit([word(1n)], { value: poolDenomination });
+    const root = await pool.read.getLastRoot();
+    await viem.assertions.revertWithCustomErrorWithArgs(
+      pool.write.withdraw(withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address, 1n)),
+      pool, "InvalidPrecision", [1n]);
+    const withdrawal = await pool.write.withdraw(withdrawalArgs(root, word(11n), recipient.account.address, relayer.account.address, 0n));
+    await viem.assertions.balancesHaveChanged(withdrawal, [
+      { address: feeManager.address, amount: rao },
+      { address: recipient.account.address, amount: poolDenomination - rao },
+    ]);
 
-      const settledFees = 2n * weiPerRao;
-      assert.equal(await feeManager.read.accruedProtocolFees(), settledFees);
-      const claim = await feeManager.write.claimProtocolFees();
-      await bittensorViem.assertions.emitWithArgs(claim, feeManager, "ProtocolFeesClaimed", [
-        getAddress(treasury.account.address), settledFees,
-      ]);
-      await bittensorViem.assertions.balancesHaveChanged(claim, [
-        { address: treasury.account.address, amount: settledFees },
-        { address: feeManager.address, amount: -settledFees },
-      ]);
-      assert.equal(await feeManager.read.accruedProtocolFees(), 0n);
-    });
-  }
+    const settledFees = 2n * rao;
+    assert.equal(await feeManager.read.accruedProtocolFees(), settledFees);
+    const claim = await feeManager.write.claimProtocolFees();
+    await viem.assertions.emitWithArgs(claim, feeManager, "ProtocolFeesClaimed", [
+      getAddress(treasury.account.address), settledFees,
+    ]);
+    await viem.assertions.balancesHaveChanged(claim, [
+      { address: treasury.account.address, amount: settledFees },
+      { address: feeManager.address, amount: -settledFees },
+    ]);
+    assert.equal(await feeManager.read.accruedProtocolFees(), 0n);
+  });
 });

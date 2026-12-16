@@ -84,8 +84,6 @@ contract MockFeeNotice {
 
   constructor(uint64 delay_) { delay = delay_; }
 
-  function settlementUnit() external pure returns (uint256) { return 1; }
-
   function protocolFee(uint256) external pure returns (uint256) { return 0; }
 
   function WITHDRAWAL_FEE_DELAY() external view returns (uint64) {

@@ -44,21 +44,10 @@ async function deployVerifier() {
 
 describe("Confluxia verifier", () => {
   test("accepts a Confluxia v1 Groth16 proof and its exact public inputs", async () => {
+    // This also covers the fallback: Hardhat has addition at 0x06, while Bittensor has it at 0x09.
     const { verifier } = await networkHelpers.loadFixture(deployVerifier);
     assert.equal(await verifier.read.verifyProof([validProof, publicInputs]), true);
   });
-
-  for (const chainId of [945, 964]) {
-    test(`falls back to a working BN254 addition precompile on chain ${chainId}`, async () => {
-      // Hardhat has addition at 0x06 and BLAKE2 at 0x09, as if Bittensor had moved to the Ethereum layout.
-      const bittensor = await network.create({ network: "default", override: { chainId } });
-      const verifier = await bittensor.viem.deployContract("Verifier");
-      assert.equal(await verifier.read.verifyProof([validProof, publicInputs]), true);
-      const changed: PublicInputs = [...publicInputs];
-      changed[2] += 1n;
-      assert.equal(await verifier.read.verifyProof([validProof, changed]), false);
-    });
-  }
 
   test("rejects a proof generated with the previous proving key", async () => {
     const { verifier } = await networkHelpers.loadFixture(deployVerifier);
