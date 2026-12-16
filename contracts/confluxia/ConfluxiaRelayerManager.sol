@@ -106,6 +106,9 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     uint64 effectiveAt;
   }
 
+  /// @notice Set once the subnet is gone. Staking stays closed and positions can be redeemed for TAO.
+  bool public windingDown;
+
   DelegateUpdate public pendingDelegateUpdate;
   ExitDelayIncrease public pendingExitDelay;
   uint64 private baseExitDelay = 7 days;
@@ -127,10 +130,12 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   event DelegateUpdateCancelled(bytes32 indexed delegate);
   event DelegateUpdated(bytes32 indexed previousDelegate, bytes32 indexed newDelegate);
   event TaoRedeemed(address indexed operator, uint256 amount);
+  event WindDownStarted();
   event SurplusSwept(address indexed treasury, uint256 amount);
 
   constructor(address admin, address payable treasury, uint16 netuid, bytes32 target, address freezer) {
-    settlementUnit = (block.chainid == 964 || block.chainid == 945) ? 1e9 : 1;
+    // Every Bittensor network settles in whole rao, whatever its chain ID. Only the local simulator uses wei.
+    settlementUnit = block.chainid == 31337 ? 1 : 1e9;
     // Staking needs both a subnet and a hotkey. Leave both zero for a fee-only manager.
     if ((netuid == 0) != (target == 0)) revert InvalidDelegate();
     NETUID = netuid;
@@ -178,7 +183,19 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     }
   }
 
-  /// @notice Follow the delegation target after its owner swaps the hotkey.
+  /// @notice Anyone can follow a hotkey swap at once, so that operators can exit before the owner can swap again.
+  /// Requires that the expected alpha has left the current delegate and is already held under the new hotkey.
+  /// Bittensor allows one swap per day, so a notice period here would let the owner lock exits indefinitely.
+  function followDelegateSwap(bytes32 newDelegate) external nonReentrant {
+    // Also rejects a manager without shares, where no alpha can prove the swap.
+    if (!_custodyLost(balance())) revert CustodyIntact();
+    if (_custodyLost(_stakeUnder(newDelegate))) revert CustodyLost();
+    emit DelegateUpdated(delegate, newDelegate);
+    delegate = newDelegate;
+  }
+
+  /// @notice Change the delegation target with notice. Needed after a swap only while no shares exist.
+  /// Otherwise use followDelegateSwap.
   function scheduleDelegateUpdate(bytes32 newDelegate) external onlyRole(DEFAULT_ADMIN_ROLE) {
     if (NETUID == 0) revert StakingDisabled();
     if (newDelegate == 0 || newDelegate == delegate) revert InvalidDelegate();
@@ -208,6 +225,15 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     delete pendingDelegateUpdate;
   }
 
+  /// @notice Permanently close staking after the subnet was dissolved and its alpha became TAO here.
+  /// Bittensor reuses netuids. Without this, alpha of a new subnet sent to this contract would look like
+  /// recovered custody, which blocks redeemTao and lets its holders stake for a share of the old TAO.
+  function startWindDown() external onlyRole(DEFAULT_ADMIN_ROLE) {
+    if (NETUID == 0 || windingDown) revert StakingDisabled();
+    windingDown = true;
+    emit WindDownStarted();
+  }
+
   function freeze(address operator, bytes32 evidence) external onlyRole(FREEZER_ROLE) {
     if (shares[operator] == 0 || frozen[operator] != 0) revert InvalidPosition();
     if (evidence == 0 || usedEvidence[evidence]) revert InvalidEvidence();
@@ -223,8 +249,9 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     _unfreeze(operator, evidence);
   }
 
-  /// @notice Anyone can lift an unresolved freeze after MAX_FREEZE.
-  /// New freezes are then blocked long enough for the operator to complete a full exit.
+  /// @notice Anyone can lift an unresolved freeze after MAX_FREEZE. The position then exits: its exit delay
+  /// starts if it was not running, so it has no capacity while new freezes are blocked. Only an admin can
+  /// return a frozen position to service, with resolve.
   function releaseExpiredFreeze(address operator) external {
     bytes32 evidence = frozen[operator];
     if (evidence == 0) revert InvalidPosition();
@@ -232,6 +259,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     if (block.timestamp < expiresAt) revert FreezeNotExpired(expiresAt);
     freezeBlockedUntil[operator] = block.timestamp + exitDelay() + ADMIN_NOTICE;
     _unfreeze(operator, evidence);
+    if (unlockAt[operator] == 0) _startExit(operator);
   }
 
   function _unfreeze(address operator, bytes32 evidence) private {
@@ -337,7 +365,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   }
 
   function stake(uint64 amount, uint256 minShares) external nonReentrant {
-    if (NETUID == 0) revert StakingDisabled();
+    if (NETUID == 0 || windingDown) revert StakingDisabled();
     if (amount == 0 || unlockAt[msg.sender] != 0 || frozen[msg.sender] != 0) revert InvalidPosition();
     uint256 beforeBalance = balance();
     // Shares priced against missing custody would dilute everyone once the custody is found again.
@@ -363,7 +391,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   }
 
   function capacity(address operator) external view returns (uint256) {
-    if (unlockAt[operator] != 0 || frozen[operator] != 0) return 0;
+    if (windingDown || unlockAt[operator] != 0 || frozen[operator] != 0) return 0;
     uint256 amount = alpha(operator);
     if (amount == 0 || amount > type(uint64).max) return 0;
     uint256 spot = PRICES.getAlphaPrice(NETUID);
@@ -375,8 +403,12 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
 
   function requestExit() external {
     if (shares[msg.sender] == 0 || unlockAt[msg.sender] != 0 || frozen[msg.sender] != 0) revert InvalidPosition();
-    unlockAt[msg.sender] = block.timestamp + exitDelay();
-    emit ExitRequested(msg.sender, unlockAt[msg.sender]);
+    _startExit(msg.sender);
+  }
+
+  function _startExit(address operator) private {
+    unlockAt[operator] = block.timestamp + exitDelay();
+    emit ExitRequested(operator, unlockAt[operator]);
   }
 
   /// @notice Withdraw the whole position. Reverts if alpha is missing, so that shares are not burned for dust.
@@ -413,7 +445,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   /// for its share of that TAO. Compare minAmount with the expected payout before calling.
   function redeemTao(uint256 minAmount) external nonReentrant {
     _requireUnlocked();
-    if (!_custodyLost(balance())) revert CustodyIntact();
+    if (!windingDown && !_custodyLost(balance())) revert CustodyIntact();
     uint256 amount = surplusTao() * shares[msg.sender] / totalShares;
     amount -= amount % settlementUnit;
     if (amount == 0 || amount < minAmount) revert BelowMinimum(amount);
@@ -424,8 +456,11 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   }
 
   /// @notice Native currency held beyond the accrued protocol fees.
+  /// Bittensor hides its existential deposit (500 rao) from the balance but still lets a contract spend it,
+  /// so the visible balance can be lower than the fees, which remain fully claimable.
   function surplusTao() public view returns (uint256) {
-    return address(this).balance - accruedProtocolFees;
+    uint256 held = address(this).balance;
+    return held > accruedProtocolFees ? held - accruedProtocolFees : 0;
   }
 
   /// @notice Send surplus TAO to the treasury. Operators have first claim while any shares exist.
@@ -451,5 +486,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     totalShares -= units;
     delete shares[msg.sender];
     delete unlockAt[msg.sender];
+    // The protection was for this exit, not for a later position.
+    delete freezeBlockedUntil[msg.sender];
   }
 }

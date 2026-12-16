@@ -396,6 +396,48 @@ describe("ConfluxiaRelayerManager staking", () => {
     assert.equal(await stake.read.custody(), 0n);
   });
 
+  test("lets anyone follow repeated delegate swaps at once so that operators can exit", async () => {
+    const { m, stake, prices, alice, bob } = await helpers.loadFixture(fixture);
+    const [first, second] = [word(999n), word(1000n)];
+    await prices.write.prices([unit * unit, unit * unit, unit]);
+    // Without shares nothing proves a swap, so an outsider cannot choose the delegate.
+    await rejects(m.write.followDelegateSwap([first], { account: bob }), m, "CustodyIntact");
+    await m.write.stake([1000n, 1n], { account: alice });
+    await rejects(m.write.followDelegateSwap([first], { account: bob }), m, "CustodyIntact");
+    await m.write.requestExit({ account: alice });
+    await helpers.time.increase(7n * day);
+
+    await stake.write.swapHotkey([first]);
+    // Hotkeys that do not hold the operators' alpha are refused.
+    for (const wrong of [zeroHash, word(727n), second]) {
+      await rejects(m.write.followDelegateSwap([wrong], { account: bob }), m, "CustodyLost");
+    }
+    const tx = await m.write.followDelegateSwap([first], { account: bob });
+    await viem.assertions.emitWithArgs(Promise.resolve(tx), m, "DelegateUpdated", [word(727n), first]);
+    assert.equal(await m.read.alpha([alice.address]), 1000n);
+    await m.write.stake([500n, 1n], { account: bob });
+    assert.notEqual(await m.read.capacity([bob.address]), 0n);
+
+    // A second swap before anyone exits is followed the same way, with no waiting.
+    await stake.write.swapHotkey([second]);
+    assert.equal(await m.read.capacity([bob.address]), 0n);
+    await m.write.followDelegateSwap([second], { account: alice });
+    await m.write.exit({ account: alice });
+    assert.equal(await stake.read.custody(), 500n);
+    assert.equal(await m.read.alpha([bob.address]), 500n);
+  });
+
+  test("does not follow a hotkey that holds only part of the expected alpha", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    await m.write.stake([1000n, 1n], { account: alice });
+    await stake.write.swapHotkey([word(999n)]);
+    await stake.write.setCustody([997n]);
+    await rejects(m.write.followDelegateSwap([word(999n)], { account: bob }), m, "CustodyLost");
+    await stake.write.setCustody([998n]);
+    await m.write.followDelegateSwap([word(999n)], { account: bob });
+    assert.equal(await m.read.delegate(), word(999n));
+  });
+
   test("expires and cancels delegate updates", async () => {
     const { m } = await helpers.loadFixture(fixture);
     await rejects(m.write.cancelDelegateUpdate(), m, "NoScheduledUpdate");
@@ -459,11 +501,66 @@ describe("ConfluxiaRelayerManager staking", () => {
     await rejects(m.write.releaseExpiredFreeze([alice.address], { account: bob }), m, "FreezeNotExpired");
     await helpers.time.setNextBlockTimestamp(expiry);
     await m.write.releaseExpiredFreeze([alice.address], { account: bob });
-    await m.write.requestExit({ account: alice });
+    // The release starts the exit, so the position cannot stay in service while it is immune.
+    assert.equal(await m.read.unlockAt([alice.address]), expiry + 7n * day);
+    await rejects(m.write.requestExit({ account: alice }), m, "InvalidPosition");
+    await rejects(m.write.stake([100n, 1n], { account: alice }), m, "InvalidPosition");
     await helpers.time.increaseTo(await m.read.unlockAt([alice.address]));
     await rejects(m.write.freeze([alice.address, word(2n)], { account: freezer }), m, "FreezeBlocked");
     await m.write.exit({ account: alice });
     assert.equal(await m.read.shares([alice.address]), 0n);
+    // A new position does not inherit the immunity.
+    await m.write.stake([100n, 1n], { account: alice });
+    await m.write.freeze([alice.address, word(2n)], { account: freezer });
+  });
+
+  test("keeps an exit that was already running when an expired freeze is released", async () => {
+    const { m, alice, freezer } = await helpers.loadFixture(fixture);
+    await m.write.stake([100n, 1n], { account: alice });
+    await m.write.requestExit({ account: alice });
+    const unlock = await m.read.unlockAt([alice.address]);
+    await m.write.freeze([alice.address, word(1n)], { account: freezer });
+    await helpers.time.increase(30n * day);
+    await m.write.releaseExpiredFreeze([alice.address]);
+    assert.equal(await m.read.unlockAt([alice.address]), unlock);
+    await m.write.exit({ account: alice });
+  });
+
+  test("redeems TAO after a wind-down even if new alpha reaches the manager", async () => {
+    const { m, stake, prices, alice, bob } = await helpers.loadFixture(fixture);
+    await prices.write.prices([unit * unit, unit * unit, unit]);
+    for (const account of [alice, bob]) {
+      await m.write.stake([1000n, 1n], { account });
+      await m.write.requestExit({ account });
+    }
+    await helpers.time.increase(7n * day);
+    await rejects(m.write.startWindDown({ account: bob }), m, "AccessControlUnauthorizedAccount");
+    // The subnet dissolves, then a new one with the same netuid sends its alpha here.
+    await helpers.setBalance(m.address, 200n * unit);
+    await stake.write.setCustody([5000n]);
+    await rejects(m.write.redeemTao([100n * unit], { account: alice }), m, "CustodyIntact");
+    await m.write.startWindDown();
+    await rejects(m.write.startWindDown(), m, "StakingDisabled");
+    await rejects(m.write.stake([10n ** 6n, 1n], { account: bob }), m, "StakingDisabled");
+    for (const account of [alice, bob]) {
+      const tx = await m.write.redeemTao([100n * unit], { account });
+      await viem.assertions.balancesHaveChanged(tx, [{ address: account.address, amount: 100n * unit }]);
+    }
+    assert.equal(await m.read.totalShares(), 0n);
+    assert.equal(await m.read.windingDown(), true);
+  });
+
+  test("winding down removes capacity but leaves exits open", async () => {
+    const { m, prices, alice } = await helpers.loadFixture(fixture);
+    await prices.write.prices([unit * unit, unit * unit, unit]);
+    await m.write.stake([unit, 1n], { account: alice });
+    assert.notEqual(await m.read.capacity([alice.address]), 0n);
+    await m.write.startWindDown();
+    assert.equal(await m.read.capacity([alice.address]), 0n);
+    await m.write.requestExit({ account: alice });
+    await helpers.time.increase(7n * day);
+    await m.write.exit({ account: alice });
+    assert.equal(await m.read.totalShares(), 0n);
   });
 
   test("requires the operator's approval for the staked amount", async () => {

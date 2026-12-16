@@ -162,6 +162,18 @@ describe("ConfluxiaRelayerManager", () => {
     assert.equal(await publicClient.getBalance({ address: feeManager.address }), 0n);
   });
 
+  test("reports no surplus and still pays all fees when the chain hides the existential deposit", async () => {
+    const { feeManager, treasury } = await networkHelpers.loadFixture(deployPools);
+    await feeManager.write.accrueProtocolFee({ value: 1000n });
+    // Bittensor reports 500 rao less than the account holds.
+    await networkHelpers.setBalance(feeManager.address, 500n);
+    assert.equal(await feeManager.read.surplusTao(), 0n);
+    await networkHelpers.setBalance(feeManager.address, 1000n);
+    const claim = await feeManager.write.claimProtocolFees();
+    await viem.assertions.balancesHaveChanged(claim, [{ address: treasury.account.address, amount: 1000n }]);
+    assert.equal(await feeManager.read.accruedProtocolFees(), 0n);
+  });
+
   test("requires the admin to cancel a pending change and gives its replacement a fresh notice period", async () => {
     const { feeManager, admin, recipient } = await networkHelpers.loadFixture(deployPools);
     await feeManager.write.scheduleWithdrawalFeeUpdate([5], { account: admin.account });
@@ -510,7 +522,8 @@ describe("ConfluxiaRelayerManager", () => {
 });
 
 describe("ConfluxiaRelayerManager on Bittensor", () => {
-  for (const chainId of [945, 964]) {
+  // 42 stands for any other Bittensor network.
+  for (const chainId of [945, 964, 42]) {
     test(`settles and claims only whole rao on chain ${chainId}`, async () => {
       // Hardhat transfers exact wei. The chain ID activates the contract's Bittensor precision checks.
       const { viem: bittensorViem, networkHelpers: bittensorHelpers } =
