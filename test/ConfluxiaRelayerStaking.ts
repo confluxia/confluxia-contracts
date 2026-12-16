@@ -24,6 +24,53 @@ async function fixture() {
 }
 
 describe("ConfluxiaRelayerManager staking", () => {
+  test("keeps the share price fair after the supply is stripped with reused donations", async () => {
+    const { m, admin, alice, bob, stake } = await helpers.loadFixture(fixture);
+    const minimum = 10n ** 8n; // About 0.0001 TAO, the smallest transfer that Bittensor accepts.
+    const loan = 10n ** 12n;
+    const deposit = 10n ** 12n;
+    const held = () => stake.read.custody() as Promise<bigint>;
+    const donate = async (amount: bigint) => stake.write.setCustody([await held() + amount]);
+    const unlock = () => helpers.time.increase(7n * day);
+
+    // Each cycle the next account stakes while a donation inflates the price. The previous one exits with the donation.
+    let [holder, next] = [alice, bob];
+    await m.write.stake([minimum, 0n], { account: holder });
+    await m.write.requestExit({ account: holder });
+    for (let cycle = 0; cycle < 6; cycle++) {
+      await donate(loan);
+      try {
+        await m.write.stake([minimum, 0n], { account: next });
+      } catch {
+        break; // The deposit is now worth less than one share.
+      }
+      await m.write.requestExit({ account: next });
+      await unlock();
+      await m.write.exit({ account: holder });
+      [holder, next] = [next, holder];
+    }
+    await unlock();
+
+    // The unlocked attacker raises the price just before a victim's deposit, then exits.
+    const supply = await m.read.totalShares();
+    await donate(supply * deposit / 2n < deposit ? supply * deposit / 2n : deposit);
+    await m.write.stake([deposit, 1n], { account: admin });
+    if (await m.read.shares([holder.address]) > 0n) await m.write.exit({ account: holder });
+    const claim = await m.read.alpha([admin.address]);
+    assert(claim >= deposit - deposit / 10n ** 6n, `victim keeps ${claim} of ${deposit}, supply was ${supply}`);
+  });
+
+  test("leaves alpha that predates the first deposit out of reach", async () => {
+    const { m, alice, stake } = await helpers.loadFixture(fixture);
+    await stake.write.setCustody([10n ** 12n]);
+    await m.write.stake([10n ** 10n, 1n], { account: alice });
+    const claim = await m.read.alpha([alice.address]);
+    assert(claim <= 10n ** 10n && claim >= 10n ** 10n - 10_000n, `claim is ${claim}`);
+    await m.write.requestExit({ account: alice });
+    await helpers.time.increase(7n * day);
+    await viem.assertions.emitWithArgs(m.write.exit({ account: alice }), m, "Exited", [getAddress(alice.address), claim]);
+  });
+
   test("rejects invalid delegation and overlapping roles at deployment", async () => {
     const { m, admin, treasury } = await helpers.loadFixture(fixture);
     const { bytecode } = await artifacts.readArtifact("ConfluxiaRelayerManager");
@@ -123,8 +170,9 @@ describe("ConfluxiaRelayerManager staking", () => {
     await m.write.stake([101n, 100n * unit], { account: alice });
     await stake.write.setCustody([200n]);
     await m.write.stake([101n, 50n * unit], { account: bob });
-    assert.equal(await m.read.alpha([alice.address]), 200n);
-    assert.equal(await m.read.alpha([bob.address]), 100n);
+    // The virtual shares keep the remainder of at most one rao.
+    assert.equal(await m.read.alpha([alice.address]), 199n);
+    assert.equal(await m.read.alpha([bob.address]), 99n);
     await stake.write.setCustody([150n]);
     assert.equal(await m.read.alpha([bob.address]), 50n);
     await stake.write.setCustody([0n]);
@@ -263,21 +311,22 @@ describe("ConfluxiaRelayerManager staking", () => {
     await helpers.time.increase(7n * day);
     await m.write.exit({ account: alice });
     assert.equal(await m.read.balance(), 2n);
-    assert.equal(await m.read.alpha([bob.address]), 2n);
+    assert.equal(await m.read.alpha([bob.address]), 1n);
     await m.write.exit({ account: bob });
-    assert.equal(await m.read.balance(), 0n);
+    // One rao of the reward stays with the virtual shares.
+    assert.equal(await m.read.balance(), 1n);
     assert.equal(await m.read.totalShares(), 0n);
     assert.equal(await m.read.alpha([alice.address]), 0n);
-    await m.write.stake([1n, unit], { account: alice });
-    assert.equal(await m.read.shares([alice.address]), unit);
+    await m.write.stake([1n, 1n], { account: alice });
+    assert.equal(await m.read.shares([alice.address]), unit / 2n);
   });
 
   test("rejects zero-share deposits even when the caller sets no minimum", async () => {
     const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
     await m.write.stake([1n, 1n], { account: alice });
-    await stake.write.setCustody([unit + 1n]);
+    await stake.write.setCustody([2n * unit]);
     await rejects(m.write.stake([1n, 0n], { account: bob }), m, "InsufficientShares");
-    assert.equal(await m.read.balance(), unit + 1n);
+    assert.equal(await m.read.balance(), 2n * unit);
     assert.equal(await m.read.shares([bob.address]), 0n);
   });
 
@@ -287,9 +336,9 @@ describe("ConfluxiaRelayerManager staking", () => {
     await m.write.stake([max, 1n], { account: alice });
     await prices.write.prices([unit * unit, unit * unit, max]);
     assert.equal(await m.read.capacity([alice.address]), max * unit);
-    await stake.write.setCustody([max + 1n]);
+    await stake.write.setCustody([max + 3n]);
     assert.equal(await m.read.capacity([alice.address]), 0n);
-    assert.equal(await m.read.alpha([alice.address]), max + 1n);
+    assert.equal(await m.read.alpha([alice.address]), max + 2n);
   });
 
   test("prevents cross-operator evidence replay and keeps existing freezes after key rotation", async () => {
@@ -306,18 +355,6 @@ describe("ConfluxiaRelayerManager staking", () => {
     await rejects(m.write.resolve([alice.address, evidence]), m, "InvalidEvidence");
     await rejects(m.write.freeze([bob.address, evidence], { account: bob }), m, "InvalidEvidence");
     assert.equal(await m.read.frozen([bob.address]), zeroHash);
-  });
-
-  // Characterization tests document current accounting, not an endorsement of this policy.
-  test("assigns any pre-existing unowned custody to the first share holder", async () => {
-    const { m, stake, alice } = await helpers.loadFixture(fixture);
-    await stake.write.setCustody([50n]);
-    assert.equal(await m.read.totalShares(), 0n);
-    await m.write.stake([1n, unit], { account: alice });
-    assert.equal(await m.read.alpha([alice.address]), 51n);
-    await m.write.requestExit({ account: alice });
-    await helpers.time.increase(7n * day);
-    await viem.assertions.emitWithArgs(m.write.exit({ account: alice }), m, "Exited", [getAddress(alice.address), 51n]);
   });
 
   test("keeps a pending exit intact when the transfer precompile explicitly reverts", async () => {
@@ -526,6 +563,96 @@ describe("ConfluxiaRelayerManager staking", () => {
     await m.write.exit({ account: alice });
   });
 
+  test("blocks new freezes until a longer running exit can finish after an expired freeze", async () => {
+    const { m, alice, freezer } = await helpers.loadFixture(fixture);
+    await m.write.stake([100n, 1n], { account: alice });
+    await m.write.setExitDelay([90n * day]);
+    await helpers.time.increase(day);
+    await m.write.requestExit({ account: alice });
+    const unlock = await m.read.unlockAt([alice.address]);
+    // The exit keeps its 90 days, although the delay for new requests is now one hour.
+    await m.write.setExitDelay([3600n]);
+    await m.write.freeze([alice.address, word(1n)], { account: freezer });
+    await helpers.time.increase(30n * day);
+    await m.write.releaseExpiredFreeze([alice.address]);
+    assert.equal(await m.read.freezeBlockedUntil([alice.address]), unlock + day);
+    await helpers.time.increaseTo(unlock);
+    await rejects(m.write.freeze([alice.address, word(2n)], { account: freezer }), m, "FreezeBlocked");
+    await m.write.exit({ account: alice });
+  });
+
+  test("does not apply an exit delay increase made during a freeze to the released position", async () => {
+    const { m, alice, bob, freezer } = await helpers.loadFixture(fixture);
+    for (const account of [alice, bob]) {
+      await m.write.stake([100n, 1n], { account });
+      await m.write.freeze([account.address, word(BigInt(account.address))], { account: freezer });
+    }
+    await m.write.setExitDelay([365n * day]);
+    await helpers.time.increase(30n * day);
+    await m.write.releaseExpiredFreeze([alice.address]);
+    assert.equal(await m.read.unlockAt([alice.address]), (await client.getBlock()).timestamp + 7n * day);
+    // A decrease still benefits the operator.
+    await m.write.setExitDelay([3600n]);
+    await m.write.releaseExpiredFreeze([bob.address]);
+    assert.equal(await m.read.unlockAt([bob.address]), (await client.getBlock()).timestamp + 3600n);
+  });
+
+  test("keeps staking closed after a lossy exit when virtual shares own part of the custody", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    await stake.write.setCustody([1000n]);
+    for (const account of [alice, bob]) {
+      await m.write.stake([1000n, 1n], { account });
+      await m.write.requestExit({ account });
+    }
+    await helpers.time.increase(7n * day);
+    await stake.write.setCustody([2500n]);
+    await rejects(m.write.stake([1000n, 1n]), m, "CustodyLost");
+    await m.write.exitWithMinimum([0n], { account: alice });
+    await rejects(m.write.stake([1000n, 1n]), m, "CustodyLost");
+    await rejects(m.write.exit({ account: bob }), m, "CustodyLost");
+    await m.write.exitWithMinimum([0n], { account: bob });
+    assert.equal(await m.read.recordedCustody(), 0n);
+    await m.write.stake([1000n, 1n]);
+  });
+
+  test("refuses a delegate update that would strand emissions under the current hotkey", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    const next = word(999n);
+    await m.write.scheduleDelegateUpdate([next]);
+    await m.write.stake([1000n, 1n], { account: alice });
+    await stake.write.setCustody([3000n]);
+    // An outsider sends the recorded amount, but not the emissions, to the scheduled hotkey.
+    await stake.write.setOtherStake([next, 1000n]);
+    await helpers.time.increase(day);
+    await rejects(m.write.executeDelegateUpdate({ account: bob }), m, "CustodyLost");
+    await stake.write.setOtherStake([next, 2998n]);
+    await m.write.executeDelegateUpdate({ account: bob });
+    assert.equal(await m.read.delegate(), next);
+  });
+
+  test("records emissions so that a swap cannot be followed to a hotkey without them", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    const [real, decoy] = [word(999n), word(1000n)];
+    await stake.write.setCustody([5n]);
+    await m.write.syncCustody();
+    assert.equal(await m.read.recordedCustody(), 0n);
+    await stake.write.setCustody([0n]);
+    await m.write.stake([1000n, 1n], { account: alice });
+    await stake.write.setCustody([3000n]);
+    await m.write.syncCustody({ account: bob });
+    assert.equal(await m.read.recordedCustody(), 3000n);
+    // Rounding within the tolerance must not lower the expectation.
+    await stake.write.setCustody([2998n]);
+    await m.write.syncCustody();
+    assert.equal(await m.read.recordedCustody(), 3000n);
+    await stake.write.swapHotkey([real]);
+    await stake.write.setOtherStake([decoy, 1000n]);
+    await rejects(m.write.syncCustody(), m, "CustodyLost");
+    await rejects(m.write.followDelegateSwap([decoy], { account: bob }), m, "CustodyLost");
+    await m.write.followDelegateSwap([real], { account: bob });
+    assert.equal(await m.read.alpha([alice.address]), 2996n);
+  });
+
   test("redeems TAO after a wind-down even if new alpha reaches the manager", async () => {
     const { m, stake, prices, alice, bob } = await helpers.loadFixture(fixture);
     await prices.write.prices([unit * unit, unit * unit, unit]);
@@ -548,6 +675,56 @@ describe("ConfluxiaRelayerManager staking", () => {
     }
     assert.equal(await m.read.totalShares(), 0n);
     assert.equal(await m.read.windingDown(), true);
+  });
+
+  test("keeps TAO from a dissolved subnet away from later deposits", async () => {
+    const { m, stake, alice, bob, treasury } = await helpers.loadFixture(fixture);
+    const claim = (account: typeof alice) => m.read.claimableTao([account.address]);
+    await m.write.stake([1000n, 1n], { account: alice });
+    await helpers.setBalance(m.address, 100n * unit);
+    // Alpha of a new subnet with the same netuid looks like intact custody, so staking is open.
+    await m.write.stake([99_000n, 1n], { account: bob });
+    assert.deepEqual([await claim(alice), await claim(bob)], [100n * unit, 0n]);
+    // TAO that arrives later is shared between both, and a top-up does not change earlier claims.
+    await helpers.setBalance(m.address, 200n * unit);
+    await m.write.stake([100_000n, 1n], { account: alice });
+    assert.deepEqual([await claim(alice), await claim(bob)], [101n * unit, 99n * unit]);
+    for (const account of [alice, bob]) await m.write.requestExit({ account });
+    await helpers.time.increase(7n * day);
+    await m.write.startWindDown();
+    await rejects(m.write.redeemTao([99n * unit + 1n], { account: bob }), m, "BelowMinimum");
+    const first = await m.write.redeemTao([0n], { account: bob });
+    await viem.assertions.balancesHaveChanged(first, [{ address: bob.address, amount: 99n * unit }]);
+    const second = await m.write.redeemTao([0n], { account: alice });
+    await viem.assertions.balancesHaveChanged(second, [{ address: alice.address, amount: 101n * unit }]);
+    assert.equal(await m.read.surplusTao(), 0n);
+    await helpers.setBalance(m.address, 5n * unit);
+    const swept = await m.write.sweepSurplus();
+    await viem.assertions.balancesHaveChanged(swept, [{ address: treasury.address, amount: 5n * unit }]);
+  });
+
+  test("leaves the TAO claim of an alpha exit to the others, and earlier surplus to the treasury", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    await helpers.setBalance(m.address, 7n * unit);
+    for (const account of [alice, bob]) {
+      await m.write.stake([1000n, 1n], { account });
+      await m.write.requestExit({ account });
+    }
+    assert.equal(await m.read.claimableTao([alice.address]), 0n);
+    await helpers.setBalance(m.address, 107n * unit);
+    await helpers.time.increase(7n * day);
+    assert.equal(await m.read.claimableTao([alice.address]), 50n * unit);
+    await m.write.exit({ account: alice });
+    assert.equal(await m.read.claimableTao([alice.address]), 0n);
+    assert.equal(await m.read.claimableTao([bob.address]), 100n * unit);
+    await stake.write.setCustody([0n]);
+    await m.write.redeemTao([100n * unit], { account: bob });
+    assert.equal(await m.read.surplusTao(), 7n * unit);
+    await m.write.sweepSurplus();
+    // A position opened after the sweep is credited normally.
+    await m.write.stake([1000n, 1n], { account: alice });
+    await helpers.setBalance(m.address, 3n * unit);
+    assert.equal(await m.read.claimableTao([alice.address]), 3n * unit);
   });
 
   test("winding down removes capacity but leaves exits open", async () => {
@@ -605,12 +782,31 @@ describe("ConfluxiaRelayerManager staking", () => {
           assert.ok(received + 100n >= paidIn.get(account.address)!, context);
           paidIn.set(account.address, 0n);
         }
+        // TAO can arrive at any time, including while no shares exist.
+        if (random(3) === 0) {
+          await helpers.setBalance(m.address, await client.getBalance({ address: m.address }) + BigInt(random(10 ** 9)) * unit + 7n);
+        }
+        const tao = await Promise.all(accounts.map(a => m.read.claimableTao([a.address])));
+        assert.ok(tao.reduce((a, b) => a + b) <= await m.read.surplusTao(), context);
         const custody = await stake.read.custody() as bigint;
         const units = await Promise.all(accounts.map(a => m.read.shares([a.address])));
         const claims = await Promise.all(accounts.map(a => m.read.alpha([a.address])));
         assert.equal(units.reduce((a, b) => a + b), await m.read.totalShares(), context);
         assert.ok(claims.reduce((a, b) => a + b) <= custody, context);
         assert.ok(await m.read.recordedCustody() <= custody, context);
+      }
+      // After a wind-down every position can redeem at least the TAO quoted before the others left.
+      await m.write.startWindDown();
+      const quotes = await Promise.all(accounts.map(a => m.read.claimableTao([a.address])));
+      for (const account of accounts) {
+        if (await m.read.shares([account.address]) > 0n && await m.read.unlockAt([account.address]) === 0n) {
+          await m.write.requestExit({ account });
+        }
+      }
+      await helpers.time.increase(7n * day);
+      for (const [index, account] of accounts.entries()) {
+        if (quotes[index] < unit) continue;
+        await m.write.redeemTao([quotes[index] - quotes[index] % unit], { account });
       }
     }
   });

@@ -32,6 +32,10 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   uint64 public constant MAX_FREEZE = 30 days;
   /// @notice Allowed difference, in alpha rao, between requested and settled stake movements.
   uint256 public constant STAKE_TOLERANCE = 2;
+  /// @dev Permanent shares that nobody owns, backed by one virtual alpha rao. They keep the share price and
+  /// its rounding fair when few shares exist, and alpha sent here without a deposit goes mostly to them then.
+  uint256 private constant VIRTUAL_SHARES = 1e9;
+  uint256 private constant TAO_PRECISION = 1e36;
   /// @notice Bittensor settles native transfers in whole rao even when msg.value includes fractional rao.
   uint256 public immutable settlementUnit;
 
@@ -117,6 +121,13 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   mapping(address => bytes32) public frozen;
   mapping(address => uint256) public frozenAt;
   mapping(address => uint256) public freezeBlockedUntil;
+  /// @dev Exit delay in force when the position was frozen.
+  mapping(address => uint64) private frozenExitDelay;
+  /// @dev Surplus TAO is credited to the shares that exist when it arrives, so that later deposits cannot claim it.
+  uint256 private taoPerShare;
+  uint256 private allocatedTao;
+  mapping(address => uint256) private taoPerSharePaid;
+  mapping(address => uint256) private settledTao;
   mapping(bytes32 => bool) public usedEvidence;
   event Staked(address indexed operator, uint256 alpha, uint256 units);
   event ExitRequested(address indexed operator, uint256 when);
@@ -132,6 +143,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   event TaoRedeemed(address indexed operator, uint256 amount);
   event WindDownStarted();
   event SurplusSwept(address indexed treasury, uint256 amount);
+  event CustodySynced(uint256 amount);
 
   constructor(address admin, address payable treasury, uint16 netuid, bytes32 target, address freezer) {
     // Every Bittensor network settles in whole rao, whatever its chain ID. Only the local simulator uses wei.
@@ -213,21 +225,33 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   }
 
   /// @notice Anyone can apply the change once the operators' stake is already held under the new hotkey.
+  /// The new hotkey must also hold as much as the current one, so that unrecorded emissions are not left behind.
   function executeDelegateUpdate() external nonReentrant {
     DelegateUpdate memory update = pendingDelegateUpdate;
     if (update.executeAfter == 0) revert NoScheduledUpdate();
     if (block.timestamp < update.executeAfter) revert UpdateNotReady(update.executeAfter);
     uint64 expiry = update.executeAfter + EXECUTION_WINDOW;
     if (block.timestamp >= expiry) revert UpdateExpired(expiry);
-    if (_custodyLost(_stakeUnder(update.delegate))) revert CustodyLost();
+    uint256 held = _stakeUnder(update.delegate);
+    if (_custodyLost(held) || (totalShares != 0 && held + STAKE_TOLERANCE < balance())) revert CustodyLost();
     emit DelegateUpdated(delegate, update.delegate);
     delegate = update.delegate;
     delete pendingDelegateUpdate;
   }
 
+  /// @notice Anyone can record emissions received since the last deposit or exit. Call this regularly: after a swap,
+  /// followDelegateSwap only requires the recorded amount under the new hotkey.
+  function syncCustody() external nonReentrant {
+    uint256 held = balance();
+    if (_custodyLost(held)) revert CustodyLost();
+    if (totalShares == 0 || held <= recordedCustody) return;
+    recordedCustody = held;
+    emit CustodySynced(held);
+  }
+
   /// @notice Permanently close staking after the subnet was dissolved and its alpha became TAO here.
   /// Bittensor reuses netuids. Without this, alpha of a new subnet sent to this contract would look like
-  /// recovered custody, which blocks redeemTao and lets its holders stake for a share of the old TAO.
+  /// recovered custody, which blocks redeemTao.
   function startWindDown() external onlyRole(DEFAULT_ADMIN_ROLE) {
     if (NETUID == 0 || windingDown) revert StakingDisabled();
     windingDown = true;
@@ -241,6 +265,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     usedEvidence[evidence] = true;
     frozen[operator] = evidence;
     frozenAt[operator] = block.timestamp;
+    frozenExitDelay[operator] = exitDelay();
     emit FreezeChanged(operator, evidence, true);
   }
 
@@ -251,20 +276,27 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
 
   /// @notice Anyone can lift an unresolved freeze after MAX_FREEZE. The position then exits: its exit delay
   /// starts if it was not running, so it has no capacity while new freezes are blocked. Only an admin can
-  /// return a frozen position to service, with resolve.
+  /// return a frozen position to service, with resolve. A frozen operator cannot request an exit, so a delay
+  /// increase that took effect during the freeze does not apply.
   function releaseExpiredFreeze(address operator) external {
     bytes32 evidence = frozen[operator];
     if (evidence == 0) revert InvalidPosition();
     uint256 expiresAt = frozenAt[operator] + MAX_FREEZE;
     if (block.timestamp < expiresAt) revert FreezeNotExpired(expiresAt);
-    freezeBlockedUntil[operator] = block.timestamp + exitDelay() + ADMIN_NOTICE;
+    uint64 delay = exitDelay();
+    if (frozenExitDelay[operator] < delay) delay = frozenExitDelay[operator];
     _unfreeze(operator, evidence);
-    if (unlockAt[operator] == 0) _startExit(operator);
+    if (unlockAt[operator] == 0) _startExit(operator, delay);
+    // A running exit can end later than the current delay, because it keeps the delay of its request.
+    uint256 exitBy = block.timestamp + delay;
+    if (unlockAt[operator] > exitBy) exitBy = unlockAt[operator];
+    freezeBlockedUntil[operator] = exitBy + ADMIN_NOTICE;
   }
 
   function _unfreeze(address operator, bytes32 evidence) private {
     delete frozen[operator];
     delete frozenAt[operator];
+    delete frozenExitDelay[operator];
     emit FreezeChanged(operator, evidence, false);
   }
 
@@ -378,8 +410,9 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     if (received > uint256(amount) + STAKE_TOLERANCE) revert InvalidStakeTransfer();
     // Rounding in the depositor's favor stays with the pool.
     if (received > amount) received = amount;
-    uint256 units = totalShares == 0 ? received * 1e9 : received * totalShares / beforeBalance;
+    uint256 units = received * (totalShares + VIRTUAL_SHARES) / (beforeBalance + 1);
     if (units == 0 || units < minShares) revert InsufficientShares();
+    _settleTao(msg.sender);
     shares[msg.sender] += units;
     totalShares += units;
     recordedCustody = afterBalance;
@@ -387,7 +420,11 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   }
 
   function alpha(address operator) public view returns (uint256) {
-    return totalShares == 0 ? 0 : balance() * shares[operator] / totalShares;
+    return _toAlpha(shares[operator], balance());
+  }
+
+  function _toAlpha(uint256 units, uint256 held) private view returns (uint256) {
+    return units * (held + 1) / (totalShares + VIRTUAL_SHARES);
   }
 
   function capacity(address operator) external view returns (uint256) {
@@ -403,11 +440,11 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
 
   function requestExit() external {
     if (shares[msg.sender] == 0 || unlockAt[msg.sender] != 0 || frozen[msg.sender] != 0) revert InvalidPosition();
-    _startExit(msg.sender);
+    _startExit(msg.sender, exitDelay());
   }
 
-  function _startExit(address operator) private {
-    unlockAt[operator] = block.timestamp + exitDelay();
+  function _startExit(address operator, uint64 delay) private {
+    unlockAt[operator] = block.timestamp + delay;
     emit ExitRequested(operator, unlockAt[operator]);
   }
 
@@ -426,7 +463,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     _requireUnlocked();
     uint256 beforeBalance = balance();
     bool lost = _custodyLost(beforeBalance);
-    uint256 amount = beforeBalance * shares[msg.sender] / totalShares;
+    uint256 amount = _toAlpha(shares[msg.sender], beforeBalance);
     if (amount == 0) revert InvalidPosition();
     _burnPosition();
     moveStake(abi.encodeCall(IStakeV2.transferStake,
@@ -442,17 +479,42 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
   }
 
   /// @notice If the subnet's alpha was converted to TAO and credited here, burn an unlocked position
-  /// for its share of that TAO. Compare minAmount with the expected payout before calling.
+  /// for its share of that TAO. Compare minAmount with claimableTao before calling.
   function redeemTao(uint256 minAmount) external nonReentrant {
     _requireUnlocked();
     if (!windingDown && !_custodyLost(balance())) revert CustodyIntact();
-    uint256 amount = surplusTao() * shares[msg.sender] / totalShares;
+    uint256 amount = claimableTao(msg.sender);
     amount -= amount % settlementUnit;
     if (amount == 0 || amount < minAmount) revert BelowMinimum(amount);
     _burnPosition();
     emit TaoRedeemed(msg.sender, amount);
     (bool success, ) = msg.sender.call{ value: amount }("");
     if (!success) revert NativeTransferFailed();
+  }
+
+  /// @notice TAO that the position can redeem, before rounding down to the settlement unit. It only includes TAO
+  /// that arrived while the position's shares existed. Leaving with exit gives it up to the remaining operators.
+  function claimableTao(address operator) public view returns (uint256) {
+    uint256 perShare = taoPerShare;
+    uint256 surplus = surplusTao();
+    if (totalShares != 0 && surplus > allocatedTao) {
+      perShare += (surplus - allocatedTao) * TAO_PRECISION / totalShares;
+    }
+    return settledTao[operator] + shares[operator] * (perShare - taoPerSharePaid[operator]) / TAO_PRECISION;
+  }
+
+  /// @dev Credit new surplus to the existing shares. Call before any change of shares.
+  function _settleTao(address operator) private {
+    settledTao[operator] = claimableTao(operator);
+    uint256 surplus = surplusTao();
+    if (totalShares == 0) {
+      // Left for sweepSurplus. Later positions have no claim on it.
+      allocatedTao = surplus;
+    } else if (surplus > allocatedTao) {
+      taoPerShare += (surplus - allocatedTao) * TAO_PRECISION / totalShares;
+      allocatedTao = surplus;
+    }
+    taoPerSharePaid[operator] = taoPerShare;
   }
 
   /// @notice Native currency held beyond the accrued protocol fees.
@@ -479,10 +541,15 @@ contract ConfluxiaRelayerManager is AccessControlEnumerable, ReentrancyGuard {
     if (unlockAt[msg.sender] == 0 || block.timestamp < unlockAt[msg.sender] || frozen[msg.sender] != 0) revert ExitLocked();
   }
 
-  /// @dev Scales expected custody with the burned shares. A normal exit then replaces it with the real balance.
+  /// @dev Reduces expected custody by the position's claim on it, leaving the part that belongs to the virtual
+  /// shares. A normal exit then replaces it with the real balance.
   function _burnPosition() private {
     uint256 units = shares[msg.sender];
-    recordedCustody -= recordedCustody * units / totalShares;
+    _settleTao(msg.sender);
+    allocatedTao -= settledTao[msg.sender];
+    delete settledTao[msg.sender];
+    delete taoPerSharePaid[msg.sender];
+    recordedCustody = totalShares == units ? 0 : recordedCustody - _toAlpha(units, recordedCustody);
     totalShares -= units;
     delete shares[msg.sender];
     delete unlockAt[msg.sender];

@@ -11,6 +11,9 @@ contract RelayPrecompiles {
   bytes32 public destination;
   // Test hotkey 727 unless swapHotkey moved the stake.
   bytes32 private swapped;
+  // Alpha that the manager's coldkey holds under any other hotkey, for example after a donation.
+  mapping(bytes32 => uint256) public otherStake;
+  function setOtherStake(bytes32 hotkey, uint256 amount) external { otherStake[hotkey] = amount; }
   uint256 public exitDust;
   bool public enforceAllowance;
   mapping(address => mapping(address => uint256)) public allowance;
@@ -48,7 +51,7 @@ contract RelayPrecompiles {
   }
   function getStake(bytes32 hotkey, bytes32, uint256 netuid) external view returns (uint256) {
     require(netuid == subnet());
-    return hotkey == held() ? custody : 0;
+    return hotkey == held() ? custody : otherStake[hotkey];
   }
   function transferStakeFrom(address source, address target, bytes32 hotkey, uint256 from, uint256 to, uint256 amount) external {
     require(!fail && from == subnet() && to == subnet() && msg.sender == target && hotkey == held());
