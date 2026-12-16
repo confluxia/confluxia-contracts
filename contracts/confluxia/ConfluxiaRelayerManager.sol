@@ -37,6 +37,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
   uint64 public constant EXECUTION_WINDOW = 7 days;
   /// @notice Notice period for delegate changes and exit delay increases.
   uint64 public constant ADMIN_NOTICE = 1 days;
+  uint64 private constant DEFAULT_EXIT_DELAY = 7 days;
   uint64 private constant MIN_EXIT_DELAY = 1 hours;
   uint64 private constant MAX_EXIT_DELAY = 365 days;
   /// @notice Anyone can lift a freeze once the position was frozen for this long. Time before a resolve counts
@@ -157,7 +158,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
   mapping(address => uint256) public frozenAt;
   mapping(address => uint256) public freezeBlockedUntil;
   mapping(bytes32 => bool) public usedEvidence;
-  /// @dev Exit delay in force when the position was frozen.
+  /// @dev Exit delay in force when the position was frozen. Kept after a resolve, see _exitDelayOf.
   mapping(address => uint64) private frozenExitDelay;
   /// @dev When an admin last resolved a freeze, and how long the position had been frozen by then.
   mapping(address => uint256) private resolvedAt;
@@ -180,7 +181,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
   {
     __AccessControlEnumerable_init();
     __ReentrancyGuard_init();
-    baseExitDelay = 7 days;
+    baseExitDelay = DEFAULT_EXIT_DELAY;
     // Staking needs both a subnet and a hotkey. Leave both zero for a fee-only manager.
     if ((netuid == 0) != (target == 0)) revert InvalidDelegate();
     NETUID = netuid;
@@ -216,7 +217,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
 
   /// @notice Increases apply after ADMIN_NOTICE so that operators can request an exit first.
   /// Decreases apply immediately. Any call replaces a pending increase.
-  /// Existing exit requests retain their original unlock timestamp.
+  /// Existing exit requests retain their unlock timestamp. After a decrease, requestExit can be called again.
   function setExitDelay(uint64 newDelay) external onlyRole(DEFAULT_ADMIN_ROLE) {
     if (newDelay < MIN_EXIT_DELAY || newDelay > MAX_EXIT_DELAY) revert InvalidTimelock();
     uint64 previous = exitDelay();
@@ -339,7 +340,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
     // Otherwise a freezer could restart MAX_FREEZE after each resolve.
     bool continued = block.timestamp < resolvedAt[operator] + MAX_FREEZE;
     frozenAt[operator] = block.timestamp - (continued ? frozenTime[operator] : 0);
-    frozenExitDelay[operator] = exitDelay();
+    frozenExitDelay[operator] = _exitDelayOf(operator);
     emit FreezeChanged(operator, evidence, true);
   }
 
@@ -361,6 +362,7 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
     if (block.timestamp < expiresAt) revert FreezeNotExpired(expiresAt);
     uint64 delay = exitDelay();
     if (frozenExitDelay[operator] < delay) delay = frozenExitDelay[operator];
+    delete frozenExitDelay[operator];
     _unfreeze(operator, evidence);
     if (unlockAt[operator] == 0) _startExit(operator, delay);
     // A running exit can end later than the current delay, because it keeps the delay of its request.
@@ -372,7 +374,6 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
   function _unfreeze(address operator, bytes32 evidence) private {
     delete frozen[operator];
     delete frozenAt[operator];
-    delete frozenExitDelay[operator];
     emit FreezeChanged(operator, evidence, false);
   }
 
@@ -514,9 +515,21 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
     return mark < sale ? mark : sale;
   }
 
+  /// @notice Start the exit of the whole position. Call it again after the delay was decreased, to unlock sooner.
   function requestExit() external {
-    if (shares[msg.sender] == 0 || unlockAt[msg.sender] != 0 || frozen[msg.sender] != 0) revert InvalidPosition();
-    _startExit(msg.sender, exitDelay());
+    if (shares[msg.sender] == 0 || frozen[msg.sender] != 0) revert InvalidPosition();
+    uint64 delay = _exitDelayOf(msg.sender);
+    if (unlockAt[msg.sender] != 0 && block.timestamp + delay >= unlockAt[msg.sender]) revert InvalidPosition();
+    _startExit(msg.sender, delay);
+  }
+
+  /// @dev A frozen operator cannot use the notice of a delay increase. After a resolve, the delay from before the
+  /// freeze stays available for the same period.
+  function _exitDelayOf(address operator) private view returns (uint64) {
+    uint64 delay = exitDelay();
+    uint64 earlier = frozenExitDelay[operator];
+    bool noticed = block.timestamp >= resolvedAt[operator] + ADMIN_NOTICE;
+    return noticed || earlier == 0 || earlier > delay ? delay : earlier;
   }
 
   function _startExit(address operator, uint64 delay) private {
@@ -633,5 +646,6 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
     delete freezeBlockedUntil[msg.sender];
     delete resolvedAt[msg.sender];
     delete frozenTime[msg.sender];
+    delete frozenExitDelay[msg.sender];
   }
 }

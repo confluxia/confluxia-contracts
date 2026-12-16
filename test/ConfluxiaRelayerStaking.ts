@@ -140,6 +140,47 @@ describe("ConfluxiaRelayerManager staking", () => {
     await rejects(m.write.exit({ account: bob }), m, "ExitLocked");
   });
 
+  test("lets a running exit adopt a shorter delay, but never a longer one", async () => {
+    const { m, freezer, alice } = await helpers.loadFixture(fixture);
+    await m.write.stake([100n, 1n], { account: alice });
+    await m.write.requestExit({ account: alice });
+    await rejects(m.write.requestExit({ account: alice }), m, "InvalidPosition");
+    await m.write.setExitDelay([day]);
+    await m.write.freeze([alice.address, word(1n)], { account: freezer });
+    await rejects(m.write.requestExit({ account: alice }), m, "InvalidPosition");
+    await m.write.resolve([alice.address, word(1n)]);
+    await m.write.requestExit({ account: alice });
+    const unlock = await m.read.unlockAt([alice.address]);
+    assert.equal(unlock, (await client.getBlock()).timestamp + day);
+    await rejects(m.write.requestExit({ account: alice }), m, "InvalidPosition");
+    await helpers.time.setNextBlockTimestamp(unlock);
+    await m.write.exit({ account: alice });
+  });
+
+  test("gives a resolved operator the notice of a delay increase that it missed while frozen", async () => {
+    const { m, freezer, alice, bob } = await helpers.loadFixture(fixture);
+    const freeze = (id: bigint) => m.write.freeze([alice.address, word(id)], { account: freezer });
+    for (const account of [alice, bob]) await m.write.stake([100n, 1n], { account });
+    await freeze(1n);
+    await m.write.setExitDelay([365n * day]);
+    await helpers.time.increase(2n * day);
+    await m.write.resolve([alice.address, word(1n)]);
+    // A new freeze within the notice does not take the earlier delay away.
+    await freeze(2n);
+    await helpers.time.increase(2n * day);
+    await m.write.resolve([alice.address, word(2n)]);
+    const snapshot = await helpers.takeSnapshot();
+    const unlocks = async (account: typeof alice) => {
+      await m.write.requestExit({ account });
+      return await m.read.unlockAt([account.address]) - (await client.getBlock()).timestamp;
+    };
+    assert.equal(await unlocks(alice), 7n * day);
+    assert.equal(await unlocks(bob), 365n * day);
+    await snapshot.restore();
+    await helpers.time.increase(day);
+    assert.equal(await unlocks(alice), 365n * day);
+  });
+
   test("freezes an exiting position, rejects replay and restores the original exit", async () => {
     const { m, freezer, alice } = await helpers.loadFixture(fixture);
     const freeze = (id: bigint) => m.write.freeze([alice.address, word(id)], { account: freezer });
