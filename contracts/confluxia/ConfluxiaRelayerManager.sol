@@ -236,17 +236,20 @@ contract ConfluxiaRelayerManager is AccessControlEnumerableUpgradeable, Reentran
   /// @notice Anyone can follow a hotkey swap at once, so that operators can exit before the owner can swap again.
   /// Requires that the expected alpha has left the current delegate and is already held under the new hotkey.
   /// Bittensor allows one swap per day, so a notice period here would let the owner lock exits indefinitely.
-  /// A pending delegate update was meant for the previous delegate and is cancelled.
+  /// An admin does not need Bittensor's record of the swap, but the alpha must be under the new hotkey all the same.
+  /// A pending delegate update stays in force, or the delegate's owner could veto every change with a daily swap.
+  /// It is only cancelled if it names the new hotkey, where the stake already is.
   function followDelegateSwap(bytes32 newDelegate) external nonReentrant {
     if (_subnetReplaced()) revert StakingDisabled();
     // Also rejects a manager without shares, where no alpha can prove the swap.
     if (!_custodyLost(balance())) revert CustodyIntact();
     if (_custodyLost(_stakeUnder(newDelegate))) revert CustodyLost();
-    if (!_isSuccessor(newDelegate)) revert NotSuccessor();
+    // The owner can overwrite the records. With notice for the admin, another swap could always come first.
+    if (!_isSuccessor(newDelegate) && !hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) revert NotSuccessor();
     emit DelegateUpdated(delegate, newDelegate);
     delegate = newDelegate;
-    if (pendingDelegateUpdate.executeAfter != 0) {
-      emit DelegateUpdateCancelled(pendingDelegateUpdate.delegate);
+    if (pendingDelegateUpdate.delegate == newDelegate) {
+      emit DelegateUpdateCancelled(newDelegate);
       delete pendingDelegateUpdate;
     }
   }

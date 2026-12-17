@@ -685,7 +685,7 @@ describe("ConfluxiaRelayerManager staking", () => {
     const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
     const [middle, real, decoy] = [word(998n), word(999n), word(1000n)];
     await m.write.stake([1000n, 1n], { account: alice });
-    await m.write.scheduleDelegateUpdate([decoy]);
+    await m.write.scheduleDelegateUpdate([real]);
     await stake.write.swapHotkey([real]);
     await stake.write.setSuccessor([word(727n), middle]);
     await stake.write.setSuccessor([middle, real]);
@@ -693,8 +693,8 @@ describe("ConfluxiaRelayerManager staking", () => {
     await rejects(m.write.followDelegateSwap([decoy], { account: bob }), m, "NotSuccessor");
     const hash = await m.write.followDelegateSwap([real], { account: bob });
     assert.equal(await m.read.delegate(), real);
-    // The update for the previous delegate cannot be executed any more.
-    await viem.assertions.emitWithArgs(Promise.resolve(hash), m, "DelegateUpdateCancelled", [decoy]);
+    // An update to the hotkey that already holds the stake has nothing left to move.
+    await viem.assertions.emitWithArgs(Promise.resolve(hash), m, "DelegateUpdateCancelled", [real]);
     await helpers.time.increase(day);
     await rejects(m.write.executeDelegateUpdate({ account: bob }), m, "NoScheduledUpdate");
     // A cycle in the records must not run forever.
@@ -702,6 +702,49 @@ describe("ConfluxiaRelayerManager staking", () => {
     await stake.write.setOtherStake([decoy, 5000n]);
     await stake.write.setSuccessor([real, real]);
     await rejects(m.write.followDelegateSwap([decoy], { account: bob }), m, "NotSuccessor");
+  });
+
+  test("does not let the delegate's owner veto a scheduled change by swapping the hotkey", async () => {
+    const { m, stake, alice, bob } = await helpers.loadFixture(fixture);
+    const [swapped, again, next] = [word(998n), word(997n), word(999n)];
+    await m.write.stake([1000n, 1n], { account: alice });
+    await m.write.scheduleDelegateUpdate([next]);
+    const pending = await m.read.pendingDelegateUpdate();
+    // One swap during the notice period, and another one right before the change.
+    await stake.write.swapHotkey([swapped]);
+    await stake.write.setSuccessor([word(727n), swapped]);
+    await m.write.followDelegateSwap([swapped], { account: bob });
+    assert.deepEqual(await m.read.pendingDelegateUpdate(), pending);
+    await helpers.time.increase(day);
+    await stake.write.swapHotkey([again]);
+    await stake.write.setSuccessor([swapped, again]);
+    await rejects(m.write.executeDelegateUpdate({ account: bob }), m, "CustodyLost");
+    await m.write.followDelegateSwap([again], { account: bob });
+    await m.write.executeDelegateUpdate({ account: bob });
+    assert.equal(await m.read.delegate(), next);
+    assert.equal(await m.read.balance(), 1000n);
+    assert.deepEqual(await m.read.pendingDelegateUpdate(), [zeroHash, 0n]);
+  });
+
+  test("lets an admin follow at once when the swap records were overwritten or broken", async () => {
+    const { m, stake, freezer, alice, bob } = await helpers.loadFixture(fixture);
+    const [real, other, empty] = [word(998n), word(997n), word(996n)];
+    await m.write.stake([1000n, 1n], { account: alice });
+    await rejects(m.write.followDelegateSwap([real]), m, "CustodyIntact");
+    await stake.write.swapHotkey([real]);
+    const snapshot = await helpers.takeSnapshot();
+    // The old hotkey was registered and swapped again, or a hotkey in the middle of the line was registered again.
+    for (const successor of [other, empty]) {
+      await stake.write.setSuccessor([word(727n), successor]);
+      for (const account of [bob, freezer]) {
+        await rejects(m.write.followDelegateSwap([real], { account }), m, "NotSuccessor");
+      }
+      await rejects(m.write.followDelegateSwap([empty]), m, "CustodyLost");
+      await m.write.followDelegateSwap([real]);
+      assert.equal(await m.read.delegate(), real);
+      assert.equal(await m.read.balance(), 1000n);
+      await snapshot.restore();
+    }
   });
 
   test("does not mistake a later subnet with the same netuid for the staked one", async () => {
