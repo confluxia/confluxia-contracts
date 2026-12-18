@@ -2,7 +2,7 @@
 
 The build pins Solidity `0.8.24`. Local builds and tests target Cancun. The production profile, which the stack deployment and upgrades use, targets Shanghai, as in earlier Bittensor deployments. OpenZeppelin Contracts 5.4.0 supplies role management, reentrancy protection and the upgrade proxy.
 
-Use Node.js 26 LTS. The repository includes Yarn 4.19.0, and `.yarnrc.yml` directs an existing Yarn launcher to that release. If your shell has no `yarn` command, you can run the same commands with `node .yarn/releases/yarn-4.19.0.cjs` in place of `yarn`.
+Use Node.js 22.13+, 24, or 26. The repository includes Yarn 4.19.0, and `.yarnrc.yml` directs an existing Yarn launcher to that release. If your shell has no `yarn` command, you can run the same commands with `node .yarn/releases/yarn-4.19.0.cjs` in place of `yarn`.
 
 ```sh
 yarn install --immutable
