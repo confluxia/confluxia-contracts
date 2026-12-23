@@ -11,11 +11,11 @@ yarn typecheck
 yarn test
 ```
 
-`yarn test` runs the TypeScript suite on an in-memory Hardhat network. It covers Merkle tree capacity and root expiry, native pool payments and rollback, and Groth16 verification against a Confluxia v1 proof, a legacy proof, and malformed inputs. Pool tests use a mock hasher and verifier. Verifier tests use the deployed Groth16 contract. Run `yarn coverage` to generate the Solidity coverage report.
+`yarn test` runs the TypeScript suite on an in-memory Hardhat network. It covers Merkle tree capacity and root expiry, native pool payments and rollback, and Groth16 verification against a current Confluxia proof, a proof from the legacy key, and malformed inputs. Pool tests use a mock hasher and verifier. Verifier tests use the deployed Groth16 contract. Run `yarn coverage` to generate the Solidity coverage report.
 
 ## Deploy the verifier
 
-Run `yarn deploy:simulate` to deploy the Confluxia v1 Groth16 verifier to an in-memory Hardhat network. To generate proofs for this verifier, use the v1 proving key and a 20-level tree. The [ceremony record](ceremony/v1/README.md) documents the artifacts and how to verify the key. The `TAOConfluxia` constructor takes the verifier address, a compatible MiMC hasher address, its denomination in EVM wei (1 TAO = 10¹⁸ wei), the required tree height of `20`, and the shared `ConfluxiaRelayerManager` address. Other heights revert during deployment.
+Run `yarn deploy:simulate` to deploy the Confluxia Groth16 verifier to an in-memory Hardhat network. To generate proofs for this verifier, use the Confluxia proving key and a 20-level tree. The [ceremony record](ceremony/v1/README.md) documents the artifacts and how to verify the key. The `TAOConfluxia` constructor takes the verifier address, a compatible MiMC hasher address, its denomination in EVM wei (1 TAO = 10¹⁸ wei), the required tree height of `20`, and the shared `ConfluxiaRelayerManager` address. Other heights revert during deployment.
 
 New pools use `uint256(keccak256("confluxia")) % FIELD_SIZE` as their empty-leaf value. Off-chain proof builders should read `ZERO_VALUE()` from the target pool and derive the higher empty nodes with the same MiMC hash used by the contract.
 
@@ -116,4 +116,4 @@ Ignition records addresses in `ignition/deployments/chain-945/` for testnet and 
 
 The stack script spaces its RPC calls and retries reads after rate limits, transient connection failures, and gateway errors. It uses the server's `Retry-After` delay when provided. If the endpoint remains unreliable, keep the deployment journal and set `BITTENSOR_TESTNET_RPC_URL` or `BITTENSOR_MAINNET_RPC_URL` in `.env` to use another endpoint on the same chain.
 
-The verifier uses Bittensor's BN254 addition precompile at `0x09`. It checks a known sum first and falls back to the standard Ethereum address `0x06` if that fails. The stricter verifier requires exactly 256 proof bytes and accepts a pairing only when the precompile returns the 32-byte encoding of `1`. It uses the existing Confluxia v1 proving key and circuit.
+The verifier uses Bittensor's BN254 addition precompile at `0x09`. It checks a known sum first and falls back to the standard Ethereum address `0x06` if that fails. The stricter verifier requires exactly 256 proof bytes and accepts a pairing only when the precompile returns the 32-byte encoding of `1`. It uses the existing Confluxia proving key and circuit.
